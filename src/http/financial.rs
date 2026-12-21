@@ -1,0 +1,698 @@
+use axum::{
+    Json, Router,
+    extract::{Extension, Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode},
+    middleware,
+    response::Response,
+    routing::{get, post},
+};
+use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::Row;
+use uuid::Uuid;
+use validator::Validate;
+
+use super::{
+    AppState,
+    auth::{AuthContext, authenticate, insert_audit_event, validate_payload},
+    success,
+};
+use crate::error::{ApiError, RequestMeta};
+
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+struct CheckoutRequest {
+    order_hash_id: Uuid,
+    discount_amount: Option<Decimal>,
+    tax_percentage: Option<Decimal>,
+    tip_amount: Option<Decimal>,
+    tip_percentage: Option<Decimal>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Validate)]
+#[serde(deny_unknown_fields)]
+struct SplitPreviewRequest {
+    order_hash_id: Uuid,
+    #[validate(range(min = 2, max = 100))]
+    split_count: i32,
+}
+
+#[derive(Debug, Deserialize, Serialize, Validate)]
+#[serde(deny_unknown_fields)]
+struct Tender {
+    payment_method_name: String,
+    amount: Decimal,
+    transaction_reference: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Validate)]
+#[serde(deny_unknown_fields)]
+struct CreateInvoiceRequest {
+    #[serde(skip)]
+    client_hash_id: Option<Uuid>,
+    order_hash_id: Uuid,
+    discount_amount: Option<Decimal>,
+    tax_percentage: Option<Decimal>,
+    tip_amount: Option<Decimal>,
+    tip_percentage: Option<Decimal>,
+    #[validate(length(min = 1, max = 20))]
+    tenders: Vec<Tender>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OfflineInvoicePayload {
+    hash_id: Uuid,
+    idempotency_key: Uuid,
+    order_hash_id: Uuid,
+    discount_amount: Option<Decimal>,
+    tax_percentage: Option<Decimal>,
+    tip_amount: Option<Decimal>,
+    tip_percentage: Option<Decimal>,
+    tenders: Vec<OfflineTenderPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OfflineTenderPayload {
+    payment_method_name: String,
+    amount: Decimal,
+    transaction_reference: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CheckoutData {
+    order_hash_id: Uuid,
+    subtotal: Decimal,
+    discount_amount: Decimal,
+    tax_amount: Decimal,
+    tip_amount: Decimal,
+    grand_total: Decimal,
+    due_amount: Decimal,
+}
+
+#[derive(Debug, Serialize)]
+struct SplitPreviewData {
+    order_hash_id: Uuid,
+    split_count: i32,
+    grand_total: Decimal,
+    each_amount: Decimal,
+    remainder: Decimal,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct InvoiceData {
+    hash_id: Uuid,
+    invoice_number: String,
+    order_hash_id: Uuid,
+    subtotal: Decimal,
+    discount_amount: Decimal,
+    tax_amount: Decimal,
+    tip_amount: Decimal,
+    grand_total: Decimal,
+    amount_paid: Decimal,
+    due_amount: Decimal,
+    created_at: DateTime<Utc>,
+}
+
+pub fn routes(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/checkout/calculate", post(calculate_checkout))
+        .route(
+            "/api/v1/checkout/split-bill/preview",
+            post(preview_split_bill),
+        )
+        .route("/api/v1/invoices", post(create_invoice))
+        .route("/api/v1/invoices/{invoice_id}", get(get_invoice))
+        .route_layer(middleware::from_fn_with_state(state, authenticate))
+}
+
+fn require_checkout(auth: &AuthContext, meta: RequestMeta) -> Result<(), ApiError> {
+    if auth.has_permission("checkout:calculate") || auth.has_permission("invoices:write") {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(meta))
+    }
+}
+
+fn require_invoice(auth: &AuthContext, meta: RequestMeta) -> Result<(), ApiError> {
+    if auth.has_permission("invoices:write") {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(meta))
+    }
+}
+
+async fn calculate_checkout(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<CheckoutRequest>,
+) -> Result<Response, ApiError> {
+    require_checkout(&auth, meta)?;
+    validate_payload(&request, meta)?;
+    let data = calculate(&state, auth.cafe_id, request, meta).await?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Checkout calculation completed successfully.",
+        data,
+    ))
+}
+
+async fn preview_split_bill(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<SplitPreviewRequest>,
+) -> Result<Response, ApiError> {
+    require_checkout(&auth, meta)?;
+    validate_payload(&request, meta)?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let row = sqlx::query(
+        "SELECT grand_total FROM orders \
+         WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE FOR SHARE",
+    )
+    .bind(request.order_hash_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    let grand_total: Decimal = row
+        .try_get("grand_total")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let split_count = Decimal::from(request.split_count);
+    let each = (grand_total / split_count).round_dp(2);
+    let remainder = grand_total - (each * split_count);
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Split-bill preview calculated successfully.",
+        SplitPreviewData {
+            order_hash_id: request.order_hash_id,
+            split_count: request.split_count,
+            grand_total,
+            each_amount: each,
+            remainder,
+        },
+    ))
+}
+
+async fn create_invoice(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<CreateInvoiceRequest>,
+) -> Result<Response, ApiError> {
+    require_invoice(&auth, meta)?;
+    validate_payload(&request, meta)?;
+    if request.tenders.is_empty() {
+        return Err(ApiError::validation(
+            meta,
+            "At least one tender is required.",
+            "tenders",
+        ));
+    }
+    let mut tender_total = Decimal::ZERO;
+    for tender in &request.tenders {
+        if tender.amount <= Decimal::ZERO {
+            return Err(ApiError::validation(
+                meta,
+                "Tender amount must be greater than zero.",
+                "tenders",
+            ));
+        }
+        tender_total += tender.amount;
+    }
+    let idempotency_key = super::orders::parse_idempotency_key(&headers, meta)?;
+    let request_hash = Sha256::digest(
+        serde_json::to_vec(&request).map_err(|error| ApiError::internal(meta, error))?,
+    )
+    .to_vec();
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    if let Some(key) = idempotency_key {
+        if let Some(record) =
+            super::orders::lookup_idempotency(&mut transaction, auth.cafe_id, key, meta).await?
+        {
+            if record.request_hash != request_hash {
+                return Err(ApiError::conflict(meta));
+            }
+            if record.state == "completed" {
+                let data = serde_json::from_value::<InvoiceData>(record.response_body.ok_or_else(
+                    || ApiError::internal(meta, "missing idempotent invoice result"),
+                )?)
+                .map_err(|error| ApiError::internal(meta, error))?;
+                transaction
+                    .commit()
+                    .await
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                return Ok(success(
+                    meta,
+                    StatusCode::CREATED,
+                    "Invoice created successfully.",
+                    data,
+                ));
+            }
+            return Err(ApiError::conflict(meta));
+        }
+        super::orders::insert_idempotency(
+            &mut transaction,
+            auth.cafe_id,
+            key,
+            "invoice.create",
+            &request_hash,
+            meta,
+        )
+        .await?;
+    }
+    let order = sqlx::query(
+        r#"
+        SELECT id, hash_id, customer_id, customer_name, phone_number, iso_code,
+               subtotal_amount, discount_amount, tax_amount, grand_total
+        FROM orders
+        WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE
+        FOR UPDATE
+        "#,
+    )
+    .bind(request.order_hash_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    let order_id: i64 = order
+        .try_get("id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let existing_invoice = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM invoices WHERE cafe_id = $1 AND order_id = $2",
+    )
+    .bind(auth.cafe_id)
+    .bind(order_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    if existing_invoice.is_some() {
+        return Err(ApiError::conflict(meta));
+    }
+    let subtotal: Decimal = order
+        .try_get("subtotal_amount")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let discount = request.discount_amount.unwrap_or(Decimal::ZERO);
+    let tax_percent = request.tax_percentage.unwrap_or(Decimal::ZERO);
+    let tip_percent = request.tip_percentage.unwrap_or(Decimal::ZERO);
+    let tip = request
+        .tip_amount
+        .unwrap_or_else(|| subtotal * tip_percent / Decimal::from(100));
+    if discount < Decimal::ZERO
+        || tax_percent < Decimal::ZERO
+        || tip_percent < Decimal::ZERO
+        || discount > subtotal
+        || tax_percent > Decimal::from(100)
+        || tip_percent > Decimal::from(100)
+    {
+        return Err(ApiError::validation(
+            meta,
+            "Checkout adjustments are outside allowed ranges.",
+            "discount_amount",
+        ));
+    }
+    let taxable = subtotal - discount;
+    let tax = (taxable * tax_percent / Decimal::from(100)).round_dp(2);
+    let tip = tip.round_dp(2);
+    let grand_total = (taxable + tax + tip).round_dp(2);
+    if tender_total < grand_total {
+        return Err(ApiError::validation(
+            meta,
+            "Tender total is less than the invoice amount.",
+            "tenders",
+        ));
+    }
+    let invoice_number = format!(
+        "INV-{}-{}",
+        Utc::now().format("%Y%m%d"),
+        Uuid::new_v4().simple()
+    );
+    let customer_id: Option<i64> = order
+        .try_get("customer_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let customer_name: Option<String> = order
+        .try_get("customer_name")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let phone_number: Option<String> = order
+        .try_get("phone_number")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let iso_code: Option<String> = order
+        .try_get("iso_code")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let invoice_row = sqlx::query(
+        r#"
+        INSERT INTO invoices
+            (invoice_number, cafe_id, hash_id, order_id, customer_id, customer_name,
+             phone_number, iso_code, tax_percentage, taxable_amount, tax_cost,
+             discount_type, discount_amount, total_cost, net_payment_amount,
+             record_amount_paid, tip_amount, tip_percentage, created_by, updated_by)
+        VALUES ($1, $2, COALESCE($3, gen_random_uuid()), $4, $5, $6, $7, $8,
+                $9, $10, $11, 0, $12, $13, $13, $14, $15, $16, $17, $17)
+        RETURNING id, hash_id, created_at
+        "#,
+    )
+    .bind(&invoice_number)
+    .bind(auth.cafe_id)
+    .bind(request.client_hash_id)
+    .bind(order_id)
+    .bind(customer_id)
+    .bind(customer_name)
+    .bind(phone_number)
+    .bind(iso_code)
+    .bind(tax_percent)
+    .bind(taxable)
+    .bind(tax)
+    .bind(discount)
+    .bind(grand_total)
+    .bind(grand_total)
+    .bind(tip)
+    .bind(tip_percent)
+    .bind(auth.user_id)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let invoice_row_id: i64 = invoice_row
+        .try_get("id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let invoice_hash_id: Uuid = invoice_row
+        .try_get("hash_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let created_at: DateTime<Utc> = invoice_row
+        .try_get("created_at")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let order_items = sqlx::query(
+        r#"
+        SELECT item_id, item_name, quantity, selling_price
+        FROM order_items
+        WHERE cafe_id = $1 AND order_id = $2
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(order_id)
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    for row in &order_items {
+        let item_id: Option<i64> = row
+            .try_get("item_id")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        let item_name: String = row
+            .try_get("item_name")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        let quantity: i32 = row
+            .try_get("quantity")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        let selling_price: Decimal = row
+            .try_get("selling_price")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        let total = selling_price * Decimal::from(quantity);
+        sqlx::query(
+            r#"
+            INSERT INTO invoice_items
+                (cafe_id, invoice_id, order_item_id, item_id, item_name,
+                 quantity, selling_price, total_price)
+            VALUES ($1, $2, NULL, $3, $4, $5, $6, $7)
+            "#,
+        )
+        .bind(auth.cafe_id)
+        .bind(invoice_row_id)
+        .bind(item_id)
+        .bind(item_name)
+        .bind(quantity)
+        .bind(selling_price)
+        .bind(total)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    }
+    for tender in &request.tenders {
+        sqlx::query(
+            r#"
+            INSERT INTO payment_transactions
+                (cafe_id, invoice_id, payment_method_name,
+                 amount, transaction_reference, payment_status)
+            VALUES ($1, $2, $3, $4, $5, 'success')
+            "#,
+        )
+        .bind(auth.cafe_id)
+        .bind(invoice_row_id)
+        .bind(&tender.payment_method_name)
+        .bind(tender.amount)
+        .bind(&tender.transaction_reference)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    }
+    sqlx::query(
+        "UPDATE orders SET status = 'completed', updated_by = $1, updated_at = NOW() WHERE id = $2",
+    )
+    .bind(auth.user_id)
+    .bind(order_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "invoice.created",
+        "invoice",
+        Some(invoice_hash_id),
+        meta,
+    )
+    .await?;
+    let response_data = InvoiceData {
+        hash_id: invoice_hash_id,
+        invoice_number,
+        order_hash_id: request.order_hash_id,
+        subtotal,
+        discount_amount: discount,
+        tax_amount: tax,
+        tip_amount: tip,
+        grand_total,
+        amount_paid: tender_total,
+        due_amount: Decimal::ZERO,
+        created_at,
+    };
+    if let Some(key) = idempotency_key {
+        let response_body = serde_json::to_value(&response_data)
+            .map_err(|error| ApiError::internal(meta, error))?;
+        super::orders::complete_idempotency(
+            &mut transaction,
+            auth.cafe_id,
+            key,
+            StatusCode::CREATED.as_u16(),
+            &response_body,
+            meta,
+        )
+        .await?;
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::CREATED,
+        "Invoice created successfully.",
+        response_data,
+    ))
+}
+
+pub(super) async fn apply_offline_invoice(
+    state: AppState,
+    meta: RequestMeta,
+    auth: AuthContext,
+    operation: &str,
+    payload: serde_json::Value,
+) -> Result<Uuid, ApiError> {
+    if operation != "CREATE" {
+        return Err(ApiError::conflict(meta));
+    }
+    let invoice: OfflineInvoicePayload = serde_json::from_value(payload).map_err(|_| {
+        ApiError::validation(meta, "Offline invoice payload is invalid.", "invoices")
+    })?;
+    let invoice_hash_id = invoice.hash_id;
+    let idempotency_key = HeaderValue::from_str(&invoice.idempotency_key.to_string())
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let mut headers = HeaderMap::new();
+    headers.insert("x-idempotency-key", idempotency_key);
+    let request = CreateInvoiceRequest {
+        client_hash_id: Some(invoice.hash_id),
+        order_hash_id: invoice.order_hash_id,
+        discount_amount: invoice.discount_amount,
+        tax_percentage: invoice.tax_percentage,
+        tip_amount: invoice.tip_amount,
+        tip_percentage: invoice.tip_percentage,
+        tenders: invoice
+            .tenders
+            .into_iter()
+            .map(|tender| Tender {
+                payment_method_name: tender.payment_method_name,
+                amount: tender.amount,
+                transaction_reference: tender.transaction_reference,
+            })
+            .collect(),
+    };
+    create_invoice(
+        State(state),
+        headers,
+        Extension(meta),
+        Extension(auth),
+        Json(request),
+    )
+    .await?;
+    Ok(invoice_hash_id)
+}
+
+async fn get_invoice(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(invoice_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    if !auth.has_permission("invoices:read") && !auth.has_permission("invoices:write") {
+        return Err(ApiError::forbidden(meta));
+    }
+    let row = sqlx::query(
+        r#"
+        SELECT i.hash_id, i.invoice_number, o.hash_id AS order_hash_id,
+               i.taxable_amount AS subtotal, i.discount_amount, i.tax_cost,
+               i.tip_amount, i.net_payment_amount AS grand_total,
+               i.record_amount_paid, i.created_at
+        FROM invoices i
+        JOIN orders o ON o.id = i.order_id
+        WHERE i.hash_id = $1 AND i.cafe_id = $2 AND i.is_deleted = FALSE
+        "#,
+    )
+    .bind(invoice_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    let grand_total: Decimal = row
+        .try_get("grand_total")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let amount_paid: Decimal = row
+        .try_get("record_amount_paid")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let invoice = InvoiceData {
+        hash_id: row
+            .try_get("hash_id")
+            .map_err(|error| ApiError::internal(meta, error))?,
+        invoice_number: row
+            .try_get("invoice_number")
+            .map_err(|error| ApiError::internal(meta, error))?,
+        order_hash_id: row
+            .try_get("order_hash_id")
+            .map_err(|error| ApiError::internal(meta, error))?,
+        subtotal: row
+            .try_get("subtotal")
+            .map_err(|error| ApiError::internal(meta, error))?,
+        discount_amount: row
+            .try_get("discount_amount")
+            .map_err(|error| ApiError::internal(meta, error))?,
+        tax_amount: row
+            .try_get("tax_cost")
+            .map_err(|error| ApiError::internal(meta, error))?,
+        tip_amount: row
+            .try_get("tip_amount")
+            .map_err(|error| ApiError::internal(meta, error))?,
+        grand_total,
+        amount_paid,
+        due_amount: (grand_total - amount_paid).max(Decimal::ZERO),
+        created_at: row
+            .try_get("created_at")
+            .map_err(|error| ApiError::internal(meta, error))?,
+    };
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Invoice retrieved successfully.",
+        invoice,
+    ))
+}
+
+async fn calculate(
+    state: &AppState,
+    cafe_id: i64,
+    request: CheckoutRequest,
+    meta: RequestMeta,
+) -> Result<CheckoutData, ApiError> {
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let row = sqlx::query(
+        "SELECT subtotal_amount FROM orders \
+         WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE FOR SHARE",
+    )
+    .bind(request.order_hash_id)
+    .bind(cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    let subtotal: Decimal = row
+        .try_get("subtotal_amount")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let discount = request.discount_amount.unwrap_or(Decimal::ZERO);
+    let tax_percent = request.tax_percentage.unwrap_or(Decimal::ZERO);
+    let tip_percent = request.tip_percentage.unwrap_or(Decimal::ZERO);
+    let tip = request
+        .tip_amount
+        .unwrap_or(subtotal * tip_percent / Decimal::from(100));
+    if discount < Decimal::ZERO
+        || tax_percent < Decimal::ZERO
+        || tip_percent < Decimal::ZERO
+        || discount > subtotal
+        || tax_percent > Decimal::from(100)
+        || tip_percent > Decimal::from(100)
+    {
+        return Err(ApiError::validation(
+            meta,
+            "Checkout adjustments are outside allowed ranges.",
+            "discount_amount",
+        ));
+    }
+    let taxable = subtotal - discount;
+    let tax = (taxable * tax_percent / Decimal::from(100)).round_dp(2);
+    let tip = tip.round_dp(2);
+    let grand_total = (taxable + tax + tip).round_dp(2);
+    Ok(CheckoutData {
+        order_hash_id: request.order_hash_id,
+        subtotal,
+        discount_amount: discount,
+        tax_amount: tax,
+        tip_amount: tip,
+        grand_total,
+        due_amount: grand_total,
+    })
+}

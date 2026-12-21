@@ -1,0 +1,59 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: coozy
+      POSTGRES_USER: coozy
+      POSTGRES_PASSWORD: ${COOZY_POSTGRES_PASSWORD:?set COOZY_POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - coozy_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U coozy -d coozy"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    image: coozy-backend:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      COOZY__SERVER__HOST: 0.0.0.0
+      COOZY__SERVER__PORT: 8080
+      COOZY__DATABASE__URL: postgres://coozy:${COOZY_POSTGRES_PASSWORD:?set COOZY_POSTGRES_PASSWORD}@postgres:5432/coozy
+      COOZY__REDIS__URL: redis://redis:6379
+      COOZY__AUTH__JWT_SECRET: ${COOZY__AUTH__JWT_SECRET:?set COOZY__AUTH__JWT_SECRET}
+      COOZY__AUTH__JWT_ISSUER: coozy
+      COOZY__AUTH__JWT_AUDIENCE: coozy-client
+    ports:
+      - "${COOZY_API_BIND_ADDRESS:-127.0.0.1}:8080:8080"
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    stop_grace_period: 30s
+
+volumes:
+  coozy_postgres:

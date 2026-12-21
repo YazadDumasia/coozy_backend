@@ -1,0 +1,176 @@
+use std::{error::Error, net::SocketAddr};
+
+use axum::serve;
+use redis::Client as RedisClient;
+use sqlx::PgPool;
+use tokio::net::TcpListener;
+
+use crate::{
+    config::AppConfig,
+    database,
+    http::{AppState, router},
+    security::TokenService,
+};
+
+pub async fn run(config: AppConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let pool: PgPool = database::connect(&config.database).await?;
+    database::run_migrations(&pool).await?;
+    database::seed_initial_data(&pool).await?;
+    let redis = RedisClient::open(config.redis.url.as_str())?;
+    let tokens = TokenService::new(
+        config.auth.jwt_secret.as_bytes(),
+        config.auth.jwt_issuer,
+        config.auth.jwt_audience,
+        config.auth.access_token_ttl_seconds,
+    )?;
+
+    let app_state = AppState::new(
+        pool,
+        redis,
+        tokens,
+        config.rate_limit,
+        config.server.trusted_proxy_ips,
+    );
+    app_state.initialize_rate_limiter().await?;
+    let app = router(app_state, config.server.max_request_body_bytes);
+
+    let address: SocketAddr = format!("{}:{}", config.server.host, config.server.port).parse()?;
+    let listener = TcpListener::bind(address).await?;
+    tracing::info!(%address, "HTTP server listening");
+
+    serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
+    Ok(())
+}
+
+pub async fn bootstrap_admin(config: AppConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let arguments = std::env::args().collect::<Vec<_>>();
+    let cafe_name = flag_value(&arguments, "--cafe-name")
+        .ok_or("missing required --cafe-name")?
+        .to_owned();
+    let first_name = flag_value(&arguments, "--first-name")
+        .ok_or("missing required --first-name")?
+        .to_owned();
+    let last_name = flag_value(&arguments, "--last-name")
+        .ok_or("missing required --last-name")?
+        .to_owned();
+    let username = flag_value(&arguments, "--username")
+        .ok_or("missing required --username")?
+        .to_owned();
+    let email = flag_value(&arguments, "--email")
+        .ok_or("missing required --email")?
+        .to_owned();
+    if cafe_name.trim().is_empty()
+        || first_name.trim().is_empty()
+        || last_name.trim().is_empty()
+        || username.trim().is_empty()
+        || email.trim().is_empty()
+    {
+        return Err("bootstrap values must not be empty".into());
+    }
+    let password = rpassword::prompt_password("Administrator password: ")?
+        .trim()
+        .to_owned();
+    let confirmation = rpassword::prompt_password("Confirm administrator password: ")?
+        .trim()
+        .to_owned();
+    if password.len() < 12 {
+        return Err("administrator password must contain at least 12 characters".into());
+    }
+    if password != confirmation {
+        return Err("administrator passwords do not match".into());
+    }
+
+    let pool = database::connect(&config.database).await?;
+    database::run_migrations(&pool).await?;
+    database::seed_initial_data(&pool).await?;
+    let existing = sqlx::query_scalar::<_, i64>(
+        r#"
+        SELECT COUNT(*)
+        FROM user_logins u
+        JOIN roles r ON r.id = u.role_id
+        WHERE r.name IN ('superuser', 'owner', 'admin')
+        "#,
+    )
+    .fetch_one(&pool)
+    .await?;
+    if existing > 0 {
+        pool.close().await;
+        return Err("an administrator already exists; bootstrap is refused".into());
+    }
+    let password_hash = crate::security::hash_password(&password)?;
+    let mut transaction = pool.begin().await?;
+    let cafe_id = sqlx::query_scalar::<_, i64>("INSERT INTO cafes (name) VALUES ($1) RETURNING id")
+        .bind(&cafe_name)
+        .fetch_one(&mut *transaction)
+        .await?;
+    sqlx::query("INSERT INTO business_profiles (cafe_id, cafe_name) VALUES ($1, $2)")
+        .bind(cafe_id)
+        .bind(&cafe_name)
+        .execute(&mut *transaction)
+        .await?;
+    let role_id = sqlx::query_scalar::<_, i64>("SELECT id FROM roles WHERE name = 'owner'")
+        .fetch_one(&mut *transaction)
+        .await?;
+    sqlx::query(
+        r#"
+        INSERT INTO user_logins
+            (cafe_id, first_name, last_name, username, email, password_hash, role_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        "#,
+    )
+    .bind(cafe_id)
+    .bind(first_name)
+    .bind(last_name)
+    .bind(username)
+    .bind(email)
+    .bind(password_hash)
+    .bind(role_id)
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    pool.close().await;
+    tracing::info!(cafe = %cafe_name, "one-time administrator bootstrap completed");
+    Ok(())
+}
+
+fn flag_value<'a>(arguments: &'a [String], flag: &str) -> Option<&'a str> {
+    arguments
+        .iter()
+        .position(|argument| argument == flag)
+        .and_then(|index| arguments.get(index + 1))
+        .map(String::as_str)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(%error, "failed to listen for Ctrl-C");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::error!(%error, "failed to listen for SIGTERM");
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("graceful shutdown initiated");
+}

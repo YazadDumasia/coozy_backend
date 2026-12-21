@@ -1,0 +1,115 @@
+# Operations
+
+## Configuration and startup
+
+Copy `.env.example` to `.env` for local development and set a real PostgreSQL URL. The checked-in `config/default.toml` intentionally contains no database credentials. Environment variables use the `COOZY__SECTION__KEY` form.
+
+On startup the service connects to PostgreSQL, acquires a PostgreSQL advisory lock, validates and applies embedded Rust migrations, seeds roles and permissions idempotently, then starts the HTTP listener. Migrations are forward-only and transactional; migration checksums detect edits to already-applied versions. No administrator or credential is seeded.
+
+`config/default.toml` contains operator defaults for pool sizing, statement/idle-transaction timeouts, UTC database sessions, and rate limits. Override them with `COOZY__SECTION__KEY` environment variables. These are server-side settings, not an admin API; database credentials and PostgreSQL superuser access must never be exposed to the Flutter client. The Compose credentials are for local development only.
+
+## Rate limiting and authorization
+
+Redis-backed atomic token buckets are shared by all API instances. Defaults are 600 requests/minute per source IP, 10 login attempts/minute per source IP, 300 requests/minute per authenticated user, and the per-key limit configured when an API key is created. Health/readiness probes and CORS preflights are exempt. Responses include `RateLimit-*` headers and a `Retry-After` header when throttled. Redis limiter failures fail closed with `503`; readiness also reports Redis as required.
+
+The server uses the TCP peer address by default and ignores forwarding headers from untrusted peers. If deployed behind a proxy, set `server.trusted_proxy_ips` to the exact proxy IPs; only then will the middleware resolve `X-Forwarded-For` from the trusted chain. Keep this list restricted to proxies you operate.
+
+Every protected operation must check a named permission, and the tenant ID comes from the authenticated identity rather than client input. The generic `staff` role has no `staff:manage` permission; migration 4 removes the historical grant for existing databases. Assign the minimum needed role and permission set.
+
+Notifications are persisted for active staff with `orders:read` or `kitchen:read`, in the same transaction as order creation. Inbox reads and read-state mutations are scoped to both authenticated cafe and user. This provides durable in-app polling; external push delivery needs a separately configured provider and is not enabled.
+
+## PostgreSQL backup and recovery
+
+The repository includes `scripts/backup-postgres.sh`. It creates a custom-format `pg_dump`, validates its archive listing with `pg_restore`, encrypts it to an `age` recipient, writes a SHA-256 checksum, and retains 35 days by default. It requires `pg_dump`, `pg_restore`, `age`, `flock`, and `sha256sum`. Configure libpq variables (`PGHOST`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`), `BACKUP_DIR` on a dedicated encrypted/off-site mount, and `BACKUP_AGE_RECIPIENT` (the recovery private key must be stored separately). Run it from a scheduler once per day, for example at 02:00 UTC:
+
+```cron
+0 2 * * * /absolute/path/to/coozy_backend/scripts/backup-postgres.sh
+```
+
+The script backs up one database, not PostgreSQL global roles or cluster configuration. Recreate those from separately controlled infrastructure configuration. For production recovery objectives shorter than one day, enable managed PostgreSQL point-in-time recovery/WAL archiving as well; daily dumps alone cannot recover transactions since the last dump. Perform a restore drill into an isolated PostgreSQL instance at least monthly, verify application migrations and critical data, and retain an off-site copy protected from the production account.
+
+For a restore drill, first verify the checksum in the selected backup directory, decrypt with the separately stored recovery identity, inspect the archive, and restore into a newly created empty database:
+
+```bash
+set -euo pipefail
+umask 077
+cd /mounted/backup/20261221T020000Z
+sha256sum --check coozy_20261221T020000Z.dump.age.sha256
+restore_dump="$(mktemp)"
+trap 'rm -f -- "$restore_dump"' EXIT
+age --decrypt --identity /secure/offline/coozy-backup-identity.txt \
+  --output "$restore_dump" coozy_20261221T020000Z.dump.age
+pg_restore --list "$restore_dump"
+pg_restore --single-transaction --exit-on-error --no-owner --no-acl \
+  --dbname="$PGDATABASE" "$restore_dump"
+```
+
+Set `PGDATABASE` and the libpq connection variables to the isolated restore instance, never production, for the drill. The decrypted temporary dump is removed on exit.
+
+## Sharding decision
+
+The service currently uses one PostgreSQL database; it does not claim to implement database sharding. Cafe IDs are the tenant boundary and are included in business records and tenant-leading indexes. Start with a well-sized primary, connection pooling, query plans, and read replicas where appropriate. Shard only after measured capacity requires it. A safe future design needs a control-plane tenant directory mapping each cafe to a shard, tenant-aware connection routing before business queries, a rehearsed tenant migration process, and explicit cross-shard reporting/backup procedures. Splitting rows now without those components would weaken consistency and complicate recovery.
+
+## Health probes
+
+Every request, including health probes, must include a UUIDv4 `X-Transaction-ID`; the server echoes it in the response header and JSON envelope. Invalid or missing IDs are rejected with `422 VALIDATION_FAILED`.
+
+- `GET /healthz` reports process liveness only. It remains healthy when a database or cache dependency is unavailable.
+- `GET /readyz` checks PostgreSQL connectivity, the recorded schema version, and Redis availability. It returns `503 SERVICE_UNAVAILABLE` when a required dependency is not ready and does not expose internal diagnostics.
+
+## Error contract
+
+Errors use the standard JSON envelope with `success: false`, `transaction_id`, a UTC timestamp, stable error `code`, safe `message`, and optional `field_errors`. Internal causes are logged with the transaction ID; database/cache error text and credentials are not returned to clients. Health/readiness responses carry no configuration, secret, or connection details.
+
+Every HTTP 4xx/5xx response is also written to `api_failure_logs`, including transaction ID, authenticated cafe/user IDs when available, method, path without query parameters, status, error code, and occurrence time. Bodies, authorization data, and query strings are never stored. If no database connection is immediately available or the log write exceeds 250 ms, the request response is preserved and the logging failure is emitted through tracing. Failure logs currently have no automatic retention policy.
+
+## Local checks
+
+```bash
+cargo fmt --all -- --check
+cargo check
+cargo test
+```
+
+The clean PostgreSQL migration test is opt-in and must use a dedicated test database URL. It creates and drops a uniquely named schema:
+
+```bash
+TEST_DATABASE_URL='postgres://.../coozy_test' cargo test --test migrations -- --ignored
+```
+
+## API documentation and metrics
+
+- Swagger-style UI: `GET /swagger-ui`
+- Versioned OpenAPI document: `GET /api/v1/openapi.json`
+- Prometheus-compatible process metric: `GET /metrics`
+
+## Docker
+
+Set the JWT signing secret and database password before starting the Compose stack:
+
+```bash
+export COOZY__AUTH__JWT_SECRET="$(openssl rand -hex 32)"
+export COOZY_POSTGRES_PASSWORD="$(openssl rand -hex 32)"
+docker compose up --build
+```
+
+PostgreSQL and Redis data are persisted by Compose volumes. The application runs as an unprivileged container user.
+
+Podman uses the same Compose file and Dockerfile. Install Podman plus a Compose provider (`podman-compose` or `docker-compose`), then run the equivalent `podman compose up --build -d` commands from the README. Keep the PostgreSQL volume for persistence; remove it only when intentionally resetting the local database. Rootless Podman is supported, and the PostgreSQL/Redis ports should remain private outside local development.
+
+The app image uses a dependency-cached Rust build stage, a minimal Debian runtime, a fixed non-root UID, and a read-only root filesystem with only `/tmp` writable. Compose publishes the API, PostgreSQL, and Redis on loopback by default. To test Flutter from another device, set `COOZY_API_BIND_ADDRESS` to the host/LAN address or `0.0.0.0`, then apply a host firewall rule so only trusted devices can reach port 8080.
+
+## One-time administrator bootstrap
+
+Provision the first cafe administrator only after the database and migrations are available:
+
+```bash
+./coozy_backend bootstrap-admin \
+  --cafe-name "Coozy Cafe" \
+  --first-name "Cafe" \
+  --last-name "Owner" \
+  --username "owner" \
+  --email "owner@example.com"
+```
+
+The command prompts for a password and refuses to run when any owner, superuser, or admin account already exists. It does not print or persist the password.

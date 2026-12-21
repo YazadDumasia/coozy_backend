@@ -1,0 +1,929 @@
+use axum::{
+    Json, Router,
+    extract::{Extension, Path, State},
+    http::StatusCode,
+    middleware,
+    response::Response,
+    routing::{get, patch, post},
+};
+use chrono::{DateTime, NaiveDate, Utc};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use sqlx::Row;
+use uuid::Uuid;
+use validator::Validate;
+
+use super::{
+    AppState,
+    auth::{AuthContext, authenticate, insert_audit_event, validate_payload},
+    success,
+};
+use crate::error::{ApiError, RequestMeta};
+
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+struct EmployeeRequest {
+    #[validate(length(min = 1, max = 150))]
+    name: String,
+    #[validate(length(min = 4, max = 30))]
+    phone_number: String,
+    #[validate(length(max = 10))]
+    iso_code: Option<String>,
+    #[validate(length(max = 100))]
+    position: Option<String>,
+    joining_date: Option<NaiveDate>,
+    #[validate(email, length(max = 255))]
+    email: Option<String>,
+    salary: Option<Decimal>,
+}
+
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+struct LeaveStatusRequest {
+    #[validate(range(min = 0, max = 2))]
+    status: i16,
+}
+
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+struct PurchaseRequest {
+    inventory_hash_id: Uuid,
+    quantity: Decimal,
+    purchase_price: Decimal,
+    vendor_name: Option<String>,
+    bill_number: Option<String>,
+    purchase_date_time: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+struct VoidRefundRequest {
+    event_type: String,
+    reference_type: String,
+    reference_id: Option<i64>,
+    order_hash_id: Option<Uuid>,
+    invoice_hash_id: Option<Uuid>,
+    #[validate(length(max = 100))]
+    table_name: Option<String>,
+    #[validate(length(max = 255))]
+    item_name: Option<String>,
+    quantity: Option<i32>,
+    amount_affected: Option<Decimal>,
+    #[validate(length(min = 1, max = 80))]
+    reason_code: String,
+    #[validate(length(min = 1, max = 200))]
+    reason_label: String,
+    #[validate(length(max = 4000))]
+    custom_notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileRequest {
+    setting_key: Option<String>,
+    setting_value: Option<serde_json::Value>,
+}
+
+pub fn routes(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/staff/employees", post(create_employee))
+        .route(
+            "/api/v1/staff/leaves/{leave_id}/status",
+            patch(update_leave_status),
+        )
+        .route(
+            "/api/v1/purchases",
+            get(list_purchases).post(create_purchase),
+        )
+        .route(
+            "/api/v1/void-refund-logs",
+            get(list_void_refunds).post(create_void_refund),
+        )
+        .route("/api/v1/orders/reorder", post(reorder_orders))
+        .route(
+            "/api/v1/settings/profile",
+            get(get_profile).put(update_profile),
+        )
+        .route(
+            "/api/v1/settings/business-profile",
+            get(get_business_profile).put(update_business_profile),
+        )
+        .route_layer(middleware::from_fn_with_state(state, authenticate))
+}
+
+fn require_staff(auth: &AuthContext, meta: RequestMeta) -> Result<(), ApiError> {
+    if auth.has_permission("staff:manage") {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(meta))
+    }
+}
+
+fn require_write(auth: &AuthContext, permission: &str, meta: RequestMeta) -> Result<(), ApiError> {
+    if auth.has_permission(permission) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(meta))
+    }
+}
+
+async fn create_employee(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<EmployeeRequest>,
+) -> Result<Response, ApiError> {
+    require_staff(&auth, meta)?;
+    validate_payload(&request, meta)?;
+    if request
+        .salary
+        .is_some_and(|salary| salary.is_sign_negative())
+    {
+        return Err(ApiError::validation(
+            meta,
+            "salary must be zero or greater.",
+            "salary",
+        ));
+    }
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let row = sqlx::query(
+        r#"
+        INSERT INTO employees
+            (cafe_id, name, phone_number, iso_code, position, joining_date,
+             email, salary, created_by, updated_by)
+        VALUES ($1, $2, $3, COALESCE($4, '+91'), $5, $6, $7, $8, $9, $9)
+        RETURNING hash_id
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(&request.name)
+    .bind(&request.phone_number)
+    .bind(&request.iso_code)
+    .bind(&request.position)
+    .bind(request.joining_date)
+    .bind(&request.email)
+    .bind(request.salary)
+    .bind(auth.user_id)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| map_unique_conflict(meta, error))?;
+    let hash_id: Uuid = row
+        .try_get("hash_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "employee.created",
+        "employee",
+        Some(hash_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::CREATED,
+        "Employee created successfully.",
+        serde_json::json!({"hash_id": hash_id}),
+    ))
+}
+
+async fn update_leave_status(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(leave_id): Path<i64>,
+    Json(request): Json<LeaveStatusRequest>,
+) -> Result<Response, ApiError> {
+    require_staff(&auth, meta)?;
+    validate_payload(&request, meta)?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let result = sqlx::query(
+        "UPDATE leaves SET current_status = $1, updated_by = $2, updated_at = NOW() \
+         WHERE id = $3 AND cafe_id = $4 AND is_deleted = FALSE",
+    )
+    .bind(request.status)
+    .bind(auth.user_id)
+    .bind(leave_id)
+    .bind(auth.cafe_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError::not_found(meta));
+    }
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "leave.status_updated",
+        "leave",
+        None,
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Leave status updated successfully.",
+        Option::<()>::None,
+    ))
+}
+
+async fn list_purchases(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, "inventory:read", meta)?;
+    let rows = sqlx::query(
+        r#"
+        SELECT hash_id, name, purchase_unit, purchase_qty, purchase_price,
+               vendor_name, bill_number, purchase_date_time, created_at
+        FROM purchase
+        WHERE cafe_id = $1
+        ORDER BY purchase_date_time DESC
+        LIMIT 500
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let purchases = rows
+        .iter()
+        .map(|row| {
+            Ok(serde_json::json!({
+                "hash_id": row.try_get::<Uuid, _>("hash_id")?,
+                "name": row.try_get::<Option<String>, _>("name")?,
+                "purchase_unit": row.try_get::<Option<String>, _>("purchase_unit")?,
+                "purchase_qty": row.try_get::<Decimal, _>("purchase_qty")?,
+                "purchase_price": row.try_get::<Decimal, _>("purchase_price")?,
+                "vendor_name": row.try_get::<Option<String>, _>("vendor_name")?,
+                "bill_number": row.try_get::<Option<String>, _>("bill_number")?,
+                "purchase_date_time": row.try_get::<DateTime<Utc>, _>("purchase_date_time")?,
+                "created_at": row.try_get::<DateTime<Utc>, _>("created_at")?
+            }))
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Purchases retrieved successfully.",
+        purchases,
+    ))
+}
+
+async fn create_purchase(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<PurchaseRequest>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, "inventory:write", meta)?;
+    validate_payload(&request, meta)?;
+    if request.quantity <= Decimal::ZERO || request.purchase_price.is_sign_negative() {
+        return Err(ApiError::validation(
+            meta,
+            "quantity and purchase price must be valid positive values.",
+            "quantity",
+        ));
+    }
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let inventory = sqlx::query(
+        "SELECT id, name, purchase_unit, current_stock FROM inventory \
+         WHERE hash_id = $1 AND cafe_id = $2 AND is_enabled = TRUE FOR UPDATE",
+    )
+    .bind(request.inventory_hash_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    let inventory_id: i64 = inventory
+        .try_get("id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let name: String = inventory
+        .try_get("name")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let unit: String = inventory
+        .try_get("purchase_unit")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let previous_stock: Decimal = inventory
+        .try_get("current_stock")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let new_stock = previous_stock + request.quantity;
+    sqlx::query(
+        "UPDATE inventory SET current_stock = $1, cost_per_unit = $2, updated_by = $3, updated_at = NOW() WHERE id = $4",
+    )
+    .bind(new_stock)
+    .bind(request.purchase_price)
+    .bind(auth.user_id)
+    .bind(inventory_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    sqlx::query(
+        r#"
+        INSERT INTO inventory_stock_adjustments
+            (cafe_id, inventory_id, inventory_name, adjustment_type,
+             adjusted_qty, previous_stock, new_stock, reason, kind, created_by)
+        VALUES ($1, $2, $3, 'add', $4, $5, $6, $7, 'purchase', $8)
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(inventory_id)
+    .bind(&name)
+    .bind(request.quantity)
+    .bind(previous_stock)
+    .bind(new_stock)
+    .bind("Purchase received")
+    .bind(auth.user_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let row = sqlx::query(
+        r#"
+        INSERT INTO purchase
+            (cafe_id, inventory_id, name, purchase_unit, purchase_qty,
+             purchase_price, vendor_name, bill_number, purchase_date_time,
+             created_by, updated_by)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, NOW()), $10, $10)
+        RETURNING hash_id
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(inventory_id)
+    .bind(name)
+    .bind(unit)
+    .bind(request.quantity)
+    .bind(request.purchase_price)
+    .bind(&request.vendor_name)
+    .bind(&request.bill_number)
+    .bind(request.purchase_date_time)
+    .bind(auth.user_id)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let hash_id: Uuid = row
+        .try_get("hash_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "purchase.created",
+        "purchase",
+        Some(hash_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::CREATED,
+        "Purchase recorded successfully.",
+        serde_json::json!({"hash_id": hash_id}),
+    ))
+}
+
+async fn list_void_refunds(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, "invoices:read", meta)?;
+    let rows = sqlx::query(
+        r#"
+        SELECT hash_id, event_type, reference_type, reference_id,
+               table_name, item_name, quantity, amount_affected,
+               reason_code, reason_label, custom_notes, performed_by, created_at
+        FROM void_refund_logs
+        WHERE cafe_id = $1
+        ORDER BY created_at DESC
+        LIMIT 500
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let logs = rows
+        .iter()
+        .map(|row| {
+            Ok(serde_json::json!({
+                "hash_id": row.try_get::<Uuid, _>("hash_id")?,
+                "event_type": row.try_get::<String, _>("event_type")?,
+                "reference_type": row.try_get::<String, _>("reference_type")?,
+                "reference_id": row.try_get::<Option<i64>, _>("reference_id")?,
+                "table_name": row.try_get::<Option<String>, _>("table_name")?,
+                "item_name": row.try_get::<Option<String>, _>("item_name")?,
+                "quantity": row.try_get::<i32, _>("quantity")?,
+                "amount_affected": row.try_get::<Decimal, _>("amount_affected")?,
+                "reason_code": row.try_get::<String, _>("reason_code")?,
+                "reason_label": row.try_get::<String, _>("reason_label")?,
+                "custom_notes": row.try_get::<Option<String>, _>("custom_notes")?,
+                "performed_by": row.try_get::<Option<String>, _>("performed_by")?,
+                "created_at": row.try_get::<DateTime<Utc>, _>("created_at")?
+            }))
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Void and refund logs retrieved successfully.",
+        logs,
+    ))
+}
+
+async fn create_void_refund(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<VoidRefundRequest>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, "invoices:write", meta)?;
+    validate_payload(&request, meta)?;
+    if !matches!(
+        request.event_type.as_str(),
+        "item_void" | "order_cancel" | "invoice_void" | "refund" | "invoice_edit"
+    ) {
+        return Err(ApiError::validation(
+            meta,
+            "event_type is not supported.",
+            "event_type",
+        ));
+    }
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let order_id = resolve_uuid_to_id(
+        &mut transaction,
+        auth.cafe_id,
+        "orders",
+        request.order_hash_id,
+        meta,
+    )
+    .await?;
+    let invoice_id = resolve_uuid_to_id(
+        &mut transaction,
+        auth.cafe_id,
+        "invoices",
+        request.invoice_hash_id,
+        meta,
+    )
+    .await?;
+    if matches!(request.event_type.as_str(), "refund" | "invoice_void") && invoice_id.is_none() {
+        return Err(ApiError::validation(
+            meta,
+            "invoice_hash_id is required for this event.",
+            "invoice_hash_id",
+        ));
+    }
+    if request.event_type == "invoice_void"
+        && let Some(invoice_id) = invoice_id
+    {
+        sqlx::query(
+            "UPDATE invoices SET is_deleted = TRUE, updated_by = $1, updated_at = NOW() \
+             WHERE id = $2 AND cafe_id = $3",
+        )
+        .bind(auth.user_id)
+        .bind(invoice_id)
+        .bind(auth.cafe_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    }
+    let row = sqlx::query(
+        r#"
+        INSERT INTO void_refund_logs
+            (cafe_id, event_type, reference_type, reference_id, order_id,
+             invoice_id, table_name, item_name, quantity, amount_affected,
+             reason_code, reason_label, custom_notes, performed_by, created_by)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+        RETURNING hash_id
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(&request.event_type)
+    .bind(&request.reference_type)
+    .bind(request.reference_id)
+    .bind(order_id)
+    .bind(invoice_id)
+    .bind(&request.table_name)
+    .bind(&request.item_name)
+    .bind(request.quantity.unwrap_or(1))
+    .bind(request.amount_affected.unwrap_or(Decimal::ZERO))
+    .bind(&request.reason_code)
+    .bind(&request.reason_label)
+    .bind(&request.custom_notes)
+    .bind("authenticated-user")
+    .bind(auth.user_id)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let hash_id: Uuid = row
+        .try_get("hash_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "financial.void_or_refund",
+        "void_refund",
+        Some(hash_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::CREATED,
+        "Void or refund event recorded successfully.",
+        serde_json::json!({"hash_id": hash_id}),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReorderOrdersRequest {
+    order_ids: Vec<Uuid>,
+}
+
+async fn reorder_orders(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<ReorderOrdersRequest>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, "orders:write", meta)?;
+    if request.order_ids.is_empty() || request.order_ids.len() > 500 {
+        return Err(ApiError::validation(
+            meta,
+            "order_ids must contain 1 to 500 entries.",
+            "order_ids",
+        ));
+    }
+    let mut unique = std::collections::HashSet::new();
+    if request.order_ids.iter().any(|id| !unique.insert(*id)) {
+        return Err(ApiError::validation(
+            meta,
+            "order_ids must be unique.",
+            "order_ids",
+        ));
+    }
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    for order_id in &request.order_ids {
+        let result = sqlx::query(
+            "UPDATE orders SET updated_by = $1, updated_at = NOW() \
+             WHERE hash_id = $2 AND cafe_id = $3",
+        )
+        .bind(auth.user_id)
+        .bind(order_id)
+        .bind(auth.cafe_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+        if result.rows_affected() == 0 {
+            return Err(ApiError::conflict(meta));
+        }
+    }
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "orders.reordered",
+        "order",
+        None,
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Orders reordered successfully.",
+        Option::<()>::None,
+    ))
+}
+
+async fn get_profile(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<Response, ApiError> {
+    let row = sqlx::query(
+        r#"
+        SELECT avatar_url, bio, preferred_language, theme_mode,
+               primary_currency, secondary_currency,
+               enable_secondary_currency, auto_print_kitchen_slip,
+               auto_print_customer_receipt, enable_detailed_item_remarks,
+               enable_qr_scanner_order_placement, enable_checkout_tip,
+               enable_multi_tender_payment, enable_split_bill,
+               navigate_to_menu_on_waitlist_seat
+        FROM user_profiles
+        WHERE user_id = $1
+        "#,
+    )
+    .bind(auth.user_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let profile = match row {
+        Some(row) => serde_json::json!({
+            "avatar_url": row.try_get::<Option<String>, _>("avatar_url").map_err(|error| ApiError::internal(meta, error))?,
+            "bio": row.try_get::<Option<String>, _>("bio").map_err(|error| ApiError::internal(meta, error))?,
+            "preferred_language": row.try_get::<String, _>("preferred_language").map_err(|error| ApiError::internal(meta, error))?,
+            "theme_mode": row.try_get::<String, _>("theme_mode").map_err(|error| ApiError::internal(meta, error))?,
+            "primary_currency": row.try_get::<String, _>("primary_currency").map_err(|error| ApiError::internal(meta, error))?,
+            "enable_checkout_tip": row.try_get::<bool, _>("enable_checkout_tip").map_err(|error| ApiError::internal(meta, error))?,
+            "enable_multi_tender_payment": row.try_get::<bool, _>("enable_multi_tender_payment").map_err(|error| ApiError::internal(meta, error))?,
+            "enable_split_bill": row.try_get::<bool, _>("enable_split_bill").map_err(|error| ApiError::internal(meta, error))?
+        }),
+        None => serde_json::json!({"preferred_language": "en", "theme_mode": "system"}),
+    };
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Profile retrieved successfully.",
+        profile,
+    ))
+}
+
+async fn update_profile(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<ProfileRequest>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, "settings:write", meta)?;
+    let key = request
+        .setting_key
+        .ok_or_else(|| ApiError::validation(meta, "setting_key is required.", "setting_key"))?;
+    let value = request
+        .setting_value
+        .ok_or_else(|| ApiError::validation(meta, "setting_value is required.", "setting_value"))?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    sqlx::query(
+        "INSERT INTO user_profiles (user_id) VALUES ($1) \
+         ON CONFLICT (user_id) DO NOTHING",
+    )
+    .bind(auth.user_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let statement = match key.as_str() {
+        "preferred_language" => Some(("preferred_language", value.as_str().map(str::to_owned))),
+        "theme_mode" => Some(("theme_mode", value.as_str().map(str::to_owned))),
+        "primary_currency" => Some(("primary_currency", value.as_str().map(str::to_owned))),
+        "secondary_currency" => Some(("secondary_currency", value.as_str().map(str::to_owned))),
+        "bio" => Some(("bio", value.as_str().map(str::to_owned))),
+        "avatar_url" => Some(("avatar_url", value.as_str().map(str::to_owned))),
+        _ => None,
+    };
+    if let Some((column, Some(text))) = statement {
+        let sql = format!(
+            "UPDATE user_profiles SET {column} = $1, updated_at = NOW() WHERE user_id = $2"
+        );
+        sqlx::query(&sql)
+            .bind(text)
+            .bind(auth.user_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+    } else {
+        let supported_boolean = [
+            "enable_secondary_currency",
+            "auto_print_kitchen_slip",
+            "auto_print_customer_receipt",
+            "enable_detailed_item_remarks",
+            "enable_qr_scanner_order_placement",
+            "enable_checkout_tip",
+            "enable_multi_tender_payment",
+            "enable_split_bill",
+            "navigate_to_menu_on_waitlist_seat",
+        ];
+        if supported_boolean.contains(&key.as_str()) {
+            let enabled = value.as_bool().ok_or_else(|| {
+                ApiError::validation(meta, "setting_value must be boolean.", "setting_value")
+            })?;
+            let sql = format!(
+                "UPDATE user_profiles SET {key} = $1, updated_at = NOW() WHERE user_id = $2"
+            );
+            sqlx::query(&sql)
+                .bind(enabled)
+                .bind(auth.user_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| ApiError::internal(meta, error))?;
+        } else {
+            return Err(ApiError::validation(
+                meta,
+                "setting_key is not supported.",
+                "setting_key",
+            ));
+        }
+    }
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "profile.updated",
+        "user_profile",
+        Some(auth.user_hash_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Profile updated successfully.",
+        Option::<()>::None,
+    ))
+}
+
+async fn get_business_profile(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<Response, ApiError> {
+    let row = sqlx::query(
+        r#"
+        SELECT cafe_name, address_line1, city, state, pincode,
+               phone, gst_number, fssai_license, updated_at
+        FROM business_profiles
+        WHERE cafe_id = $1
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let profile = match row {
+        Some(row) => serde_json::json!({
+            "cafe_name": row.try_get::<String, _>("cafe_name").map_err(|error| ApiError::internal(meta, error))?,
+            "address_line1": row.try_get::<Option<String>, _>("address_line1").map_err(|error| ApiError::internal(meta, error))?,
+            "city": row.try_get::<Option<String>, _>("city").map_err(|error| ApiError::internal(meta, error))?,
+            "state": row.try_get::<Option<String>, _>("state").map_err(|error| ApiError::internal(meta, error))?,
+            "pincode": row.try_get::<Option<String>, _>("pincode").map_err(|error| ApiError::internal(meta, error))?,
+            "phone": row.try_get::<Option<String>, _>("phone").map_err(|error| ApiError::internal(meta, error))?,
+            "gst_number": row.try_get::<Option<String>, _>("gst_number").map_err(|error| ApiError::internal(meta, error))?,
+            "fssai_license": row.try_get::<Option<String>, _>("fssai_license").map_err(|error| ApiError::internal(meta, error))?,
+            "updated_at": row.try_get::<DateTime<Utc>, _>("updated_at").map_err(|error| ApiError::internal(meta, error))?
+        }),
+        None => serde_json::json!({}),
+    };
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Business profile retrieved successfully.",
+        profile,
+    ))
+}
+
+async fn update_business_profile(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<ProfileRequest>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, "settings:write", meta)?;
+    let key = request
+        .setting_key
+        .ok_or_else(|| ApiError::validation(meta, "setting_key is required.", "setting_key"))?;
+    let value = request
+        .setting_value
+        .ok_or_else(|| ApiError::validation(meta, "setting_value is required.", "setting_value"))?;
+    let text = value
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| value.to_string());
+    if !matches!(
+        key.as_str(),
+        "cafe_name"
+            | "address_line1"
+            | "city"
+            | "state"
+            | "pincode"
+            | "phone"
+            | "gst_number"
+            | "fssai_license"
+    ) {
+        return Err(ApiError::validation(
+            meta,
+            "setting_key is not a supported business profile field.",
+            "setting_key",
+        ));
+    }
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let sql =
+        format!("UPDATE business_profiles SET {key} = $1, updated_at = NOW() WHERE cafe_id = $2");
+    sqlx::query(&sql)
+        .bind(text)
+        .bind(auth.cafe_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "business_profile.updated",
+        "business_profile",
+        None,
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Business profile updated successfully.",
+        Option::<()>::None,
+    ))
+}
+
+async fn resolve_uuid_to_id(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    cafe_id: i64,
+    table_name: &str,
+    hash_id: Option<Uuid>,
+    meta: RequestMeta,
+) -> Result<Option<i64>, ApiError> {
+    let Some(hash_id) = hash_id else {
+        return Ok(None);
+    };
+    let statement = format!("SELECT id FROM {table_name} WHERE hash_id = $1 AND cafe_id = $2");
+    let result = sqlx::query_scalar::<_, i64>(&statement)
+        .bind(hash_id)
+        .bind(cafe_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    result
+        .ok_or_else(|| ApiError::validation(meta, "referenced UUID is not valid.", "reference_id"))
+        .map(Some)
+}
+
+fn map_unique_conflict(meta: RequestMeta, error: sqlx::Error) -> ApiError {
+    if error
+        .as_database_error()
+        .is_some_and(|database_error| database_error.code().as_deref() == Some("23505"))
+    {
+        ApiError::conflict(meta)
+    } else {
+        ApiError::internal(meta, error)
+    }
+}
