@@ -44,6 +44,18 @@ impl AuthContext {
     pub(super) fn has_role(&self, role: &str) -> bool {
         self.roles.contains(role)
     }
+
+    #[cfg(test)]
+    pub(super) fn for_test(user_id: i64, roles: &[&str], permissions: &[&str]) -> Self {
+        Self {
+            user_id,
+            cafe_id: 1,
+            user_hash_id: Uuid::new_v4(),
+            session_hash_id: Uuid::new_v4(),
+            roles: roles.iter().map(|s| (*s).to_owned()).collect(),
+            permissions: permissions.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Validate)]
@@ -172,6 +184,28 @@ async fn login(
     Json(request): Json<LoginRequest>,
 ) -> Result<Response, ApiError> {
     validate_payload(&request, meta)?;
+    let redis = state
+        .rate_limit_connection()
+        .await
+        .map_err(|error| ApiError::dependency_unavailable(meta, error))?;
+    let login_key = format!(
+        "{}:{}",
+        request
+            .cafe_hash_id
+            .map_or_else(|| "any".to_owned(), |id| id.to_string()),
+        request.username.trim().to_lowercase()
+    );
+    let decision = rate_limit::consume(
+        &redis,
+        "login_user",
+        &login_key,
+        state.rate_limit.login_per_minute,
+    )
+    .await
+    .map_err(|error| ApiError::dependency_unavailable(meta, error))?;
+    if !decision.allowed {
+        return Err(ApiError::rate_limited(meta));
+    }
     let rows = sqlx::query(
         r#"
         SELECT u.id AS user_id, u.hash_id AS user_hash_id, u.cafe_id,

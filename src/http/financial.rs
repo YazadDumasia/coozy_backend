@@ -74,7 +74,21 @@ struct OfflineInvoicePayload {
     tenders: Vec<OfflineTenderPayload>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OfflineInvoiceMutationPayload {
+    hash_id: Uuid,
+    idempotency_key: Option<Uuid>,
+    order_hash_id: Option<Uuid>,
+    discount_amount: Option<Decimal>,
+    tax_percentage: Option<Decimal>,
+    tip_amount: Option<Decimal>,
+    tip_percentage: Option<Decimal>,
+    tenders: Option<Vec<OfflineTenderPayload>>,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OfflineTenderPayload {
     payment_method_name: String,
@@ -283,7 +297,7 @@ async fn create_invoice(
     }
     let order = sqlx::query(
         r#"
-        SELECT id, hash_id, customer_id, customer_name, phone_number, iso_code,
+        SELECT id, hash_id, status, customer_id, customer_name, phone_number, iso_code,
                subtotal_amount, discount_amount, tax_amount, grand_total
         FROM orders
         WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE
@@ -296,6 +310,12 @@ async fn create_invoice(
     .await
     .map_err(|error| ApiError::internal(meta, error))?
     .ok_or_else(|| ApiError::not_found(meta))?;
+    let order_status: String = order
+        .try_get("status")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    if order_status == "cancelled" {
+        return Err(ApiError::conflict(meta));
+    }
     let order_id: i64 = order
         .try_get("id")
         .map_err(|error| ApiError::internal(meta, error))?;
@@ -322,6 +342,7 @@ async fn create_invoice(
     if discount < Decimal::ZERO
         || tax_percent < Decimal::ZERO
         || tip_percent < Decimal::ZERO
+        || tip < Decimal::ZERO
         || discount > subtotal
         || tax_percent > Decimal::from(100)
         || tip_percent > Decimal::from(100)
@@ -527,6 +548,28 @@ pub(super) async fn apply_offline_invoice(
     operation: &str,
     payload: serde_json::Value,
 ) -> Result<Uuid, ApiError> {
+    if operation == "UPDATE" {
+        let mutation: OfflineInvoiceMutationPayload =
+            serde_json::from_value(payload).map_err(|_| {
+                ApiError::validation(
+                    meta,
+                    "Offline invoice update payload is invalid.",
+                    "invoices",
+                )
+            })?;
+        return update_offline_invoice(state, meta, auth, mutation).await;
+    }
+    if operation == "VOID" || operation == "REFUND" {
+        let mutation: OfflineInvoiceMutationPayload =
+            serde_json::from_value(payload).map_err(|_| {
+                ApiError::validation(
+                    meta,
+                    "Offline invoice financial mutation payload is invalid.",
+                    "invoices",
+                )
+            })?;
+        return void_or_refund_offline_invoice(state, meta, auth, mutation, operation).await;
+    }
     if operation != "CREATE" {
         return Err(ApiError::conflict(meta));
     }
@@ -564,6 +607,434 @@ pub(super) async fn apply_offline_invoice(
     )
     .await?;
     Ok(invoice_hash_id)
+}
+
+async fn update_offline_invoice(
+    state: AppState,
+    meta: RequestMeta,
+    auth: AuthContext,
+    mutation: OfflineInvoiceMutationPayload,
+) -> Result<Uuid, ApiError> {
+    require_write_for_financial(&auth, meta)?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    if let Some(key) = mutation.idempotency_key {
+        let request_hash = Sha256::digest(
+            serde_json::to_vec(&mutation).map_err(|error| ApiError::internal(meta, error))?,
+        )
+        .to_vec();
+        if let Some(record) =
+            super::orders::lookup_idempotency(&mut transaction, auth.cafe_id, key, meta).await?
+        {
+            if record.request_hash != request_hash {
+                return Err(ApiError::conflict(meta));
+            }
+            if record.state == "completed" {
+                transaction
+                    .commit()
+                    .await
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                return Ok(mutation.hash_id);
+            }
+            return Err(ApiError::conflict(meta));
+        }
+        super::orders::insert_idempotency(
+            &mut transaction,
+            auth.cafe_id,
+            key,
+            "invoice.update",
+            &request_hash,
+            meta,
+        )
+        .await?;
+    }
+    let invoice = sqlx::query(
+        r#"
+        SELECT i.id, i.order_id, i.is_deleted, o.subtotal_amount
+        FROM invoices i
+        JOIN orders o ON o.id = i.order_id
+        WHERE i.cafe_id = $1 AND i.hash_id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(mutation.hash_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let Some(invoice) = invoice else {
+        return Err(ApiError::not_found(meta));
+    };
+    if invoice
+        .try_get::<bool, _>("is_deleted")
+        .map_err(|error| ApiError::internal(meta, error))?
+    {
+        return Err(ApiError::conflict(meta));
+    }
+    let invoice_id: i64 = invoice
+        .try_get("id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let subtotal: Decimal = invoice
+        .try_get("subtotal_amount")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let discount = mutation.discount_amount.unwrap_or(Decimal::ZERO);
+    let tax_percent = mutation.tax_percentage.unwrap_or(Decimal::ZERO);
+    let tip_percent = mutation.tip_percentage.unwrap_or(Decimal::ZERO);
+    let tip = mutation
+        .tip_amount
+        .unwrap_or_else(|| subtotal * tip_percent / Decimal::from(100));
+    if discount < Decimal::ZERO
+        || tax_percent < Decimal::ZERO
+        || tip_percent < Decimal::ZERO
+        || tip < Decimal::ZERO
+        || discount > subtotal
+        || tax_percent > Decimal::from(100)
+        || tip_percent > Decimal::from(100)
+    {
+        return Err(ApiError::validation(
+            meta,
+            "Invoice adjustments are outside allowed ranges.",
+            "discount_amount",
+        ));
+    }
+    let taxable = subtotal - discount;
+    let tax = (taxable * tax_percent / Decimal::from(100)).round_dp(2);
+    let tip = tip.round_dp(2);
+    let grand_total = (taxable + tax + tip).round_dp(2);
+    let mut tender_total = Decimal::ZERO;
+    for tender in mutation.tenders.as_deref().unwrap_or_default() {
+        if tender.amount <= Decimal::ZERO {
+            return Err(ApiError::validation(
+                meta,
+                "Tender amount must be greater than zero.",
+                "tenders",
+            ));
+        }
+        tender_total += tender.amount;
+    }
+    if let Some(tenders) = &mutation.tenders {
+        if tenders.is_empty() {
+            return Err(ApiError::validation(
+                meta,
+                "At least one tender is required when updating tenders.",
+                "tenders",
+            ));
+        }
+        if tender_total < grand_total {
+            return Err(ApiError::validation(
+                meta,
+                "Tender total is less than the invoice amount.",
+                "tenders",
+            ));
+        }
+    } else {
+        let existing_paid: Decimal = sqlx::query_scalar(
+            "SELECT record_amount_paid FROM invoices WHERE cafe_id = $1 AND id = $2",
+        )
+        .bind(auth.cafe_id)
+        .bind(invoice_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+        if existing_paid < grand_total {
+            return Err(ApiError::validation(
+                meta,
+                "Existing payments are less than the updated invoice amount.",
+                "tenders",
+            ));
+        }
+    }
+    sqlx::query(
+        r#"
+        UPDATE invoices
+        SET tax_percentage = $1, taxable_amount = $2, tax_cost = $3,
+            discount_amount = $4, total_cost = $5, net_payment_amount = $5,
+            record_amount_paid = CASE WHEN $6 THEN $7 ELSE record_amount_paid END,
+            tip_amount = $8, tip_percentage = $9, updated_by = $10, updated_at = NOW()
+        WHERE cafe_id = $11 AND id = $12
+        "#,
+    )
+    .bind(tax_percent)
+    .bind(taxable)
+    .bind(tax)
+    .bind(discount)
+    .bind(grand_total)
+    .bind(mutation.tenders.is_some())
+    .bind(tender_total)
+    .bind(tip)
+    .bind(tip_percent)
+    .bind(auth.user_id)
+    .bind(auth.cafe_id)
+    .bind(invoice_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    if let Some(tenders) = &mutation.tenders {
+        let existing_net: Decimal = sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(SUM(
+                CASE
+                    WHEN payment_status = 'success' THEN amount
+                    WHEN payment_status = 'refunded' THEN -amount
+                    ELSE 0
+                END
+            ), 0)
+            FROM payment_transactions
+            WHERE cafe_id = $1 AND invoice_id = $2
+            "#,
+        )
+        .bind(auth.cafe_id)
+        .bind(invoice_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+        if existing_net > Decimal::ZERO {
+            sqlx::query(
+                r#"
+                INSERT INTO payment_transactions
+                    (cafe_id, invoice_id, payment_method_name, amount,
+                     transaction_reference, payment_status)
+                VALUES ($1, $2, 'offline_sync_reversal', $3,
+                        'invoice.offline_update_reversal', 'refunded')
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(invoice_id)
+            .bind(existing_net)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+        }
+        for tender in tenders {
+            sqlx::query(
+                r#"
+                INSERT INTO payment_transactions
+                    (cafe_id, invoice_id, payment_method_name, amount,
+                     transaction_reference, payment_status)
+                VALUES ($1, $2, $3, $4, $5, 'success')
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(invoice_id)
+            .bind(&tender.payment_method_name)
+            .bind(tender.amount)
+            .bind(&tender.transaction_reference)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+        }
+    }
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "invoice.offline_updated",
+        "invoice",
+        Some(mutation.hash_id),
+        meta,
+    )
+    .await?;
+    if let Some(key) = mutation.idempotency_key {
+        super::orders::complete_idempotency(
+            &mut transaction,
+            auth.cafe_id,
+            key,
+            StatusCode::OK.as_u16(),
+            &serde_json::json!({"hash_id": mutation.hash_id}),
+            meta,
+        )
+        .await?;
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(mutation.hash_id)
+}
+
+async fn void_or_refund_offline_invoice(
+    state: AppState,
+    meta: RequestMeta,
+    auth: AuthContext,
+    mutation: OfflineInvoiceMutationPayload,
+    operation: &str,
+) -> Result<Uuid, ApiError> {
+    require_write_for_financial(&auth, meta)?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    if let Some(key) = mutation.idempotency_key {
+        let request_hash = Sha256::digest(
+            serde_json::to_vec(&mutation).map_err(|error| ApiError::internal(meta, error))?,
+        )
+        .to_vec();
+        if let Some(record) =
+            super::orders::lookup_idempotency(&mut transaction, auth.cafe_id, key, meta).await?
+        {
+            if record.request_hash != request_hash {
+                return Err(ApiError::conflict(meta));
+            }
+            if record.state == "completed" {
+                transaction
+                    .commit()
+                    .await
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                return Ok(mutation.hash_id);
+            }
+            return Err(ApiError::conflict(meta));
+        }
+        super::orders::insert_idempotency(
+            &mut transaction,
+            auth.cafe_id,
+            key,
+            if operation == "VOID" {
+                "invoice.void"
+            } else {
+                "invoice.refund"
+            },
+            &request_hash,
+            meta,
+        )
+        .await?;
+    }
+    let invoice_row = sqlx::query(
+        r#"
+        SELECT id, is_deleted
+        FROM invoices
+        WHERE cafe_id = $1 AND hash_id = $2
+        FOR UPDATE
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(mutation.hash_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    let invoice_id: i64 = invoice_row
+        .try_get("id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let is_deleted: bool = invoice_row
+        .try_get("is_deleted")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    if is_deleted {
+        return Err(ApiError::conflict(meta));
+    }
+    let net_paid: Decimal = sqlx::query_scalar(
+        r#"
+        SELECT COALESCE(SUM(
+            CASE
+                WHEN payment_status = 'success' THEN amount
+                WHEN payment_status = 'refunded' THEN -amount
+                ELSE 0
+            END
+        ), 0)
+        FROM payment_transactions
+        WHERE cafe_id = $1 AND invoice_id = $2
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(invoice_id)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    if operation == "REFUND" && net_paid <= Decimal::ZERO {
+        return Err(ApiError::conflict(meta));
+    }
+    if operation == "VOID" {
+        sqlx::query(
+            "UPDATE invoices SET is_deleted = TRUE, updated_by = $1, updated_at = NOW() \
+             WHERE cafe_id = $2 AND id = $3",
+        )
+        .bind(auth.user_id)
+        .bind(auth.cafe_id)
+        .bind(invoice_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    }
+    if net_paid > Decimal::ZERO {
+        sqlx::query(
+            r#"
+            INSERT INTO payment_transactions
+                (cafe_id, invoice_id, payment_method_name, amount,
+                 transaction_reference, payment_status)
+            VALUES ($1, $2, 'offline_sync_refund', $3, $4, 'refunded')
+            "#,
+        )
+        .bind(auth.cafe_id)
+        .bind(invoice_id)
+        .bind(net_paid)
+        .bind(operation)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    }
+    sqlx::query(
+        r#"
+        INSERT INTO void_refund_logs
+            (cafe_id, event_type, reference_type, invoice_id, amount_affected,
+             reason_code, reason_label, custom_notes, performed_by, created_by)
+        VALUES ($1, $2, 'invoice', $3, $4, 'offline_sync', $5, $6, 'offline-sync', $7)
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(if operation == "VOID" {
+        "invoice_void"
+    } else {
+        "refund"
+    })
+    .bind(invoice_id)
+    .bind(net_paid)
+    .bind(operation)
+    .bind(&mutation.reason)
+    .bind(auth.user_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        if operation == "VOID" {
+            "invoice.offline_void"
+        } else {
+            "invoice.offline_refund"
+        },
+        "invoice",
+        Some(mutation.hash_id),
+        meta,
+    )
+    .await?;
+    if let Some(key) = mutation.idempotency_key {
+        super::orders::complete_idempotency(
+            &mut transaction,
+            auth.cafe_id,
+            key,
+            StatusCode::OK.as_u16(),
+            &serde_json::json!({"hash_id": mutation.hash_id}),
+            meta,
+        )
+        .await?;
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(mutation.hash_id)
+}
+
+fn require_write_for_financial(auth: &AuthContext, meta: RequestMeta) -> Result<(), ApiError> {
+    if auth.has_permission("financial:write") || auth.has_permission("invoices:write") {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(meta))
+    }
 }
 
 async fn get_invoice(
@@ -672,6 +1143,7 @@ async fn calculate(
     if discount < Decimal::ZERO
         || tax_percent < Decimal::ZERO
         || tip_percent < Decimal::ZERO
+        || tip < Decimal::ZERO
         || discount > subtotal
         || tax_percent > Decimal::from(100)
         || tip_percent > Decimal::from(100)

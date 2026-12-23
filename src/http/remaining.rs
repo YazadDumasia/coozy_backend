@@ -479,6 +479,26 @@ async fn create_void_refund(
             "event_type",
         ));
     }
+    if request
+        .quantity
+        .is_some_and(|qty| !(1..=10_000).contains(&qty))
+    {
+        return Err(ApiError::validation(
+            meta,
+            "quantity must be between 1 and 10000.",
+            "quantity",
+        ));
+    }
+    if request
+        .amount_affected
+        .is_some_and(|amount| amount < Decimal::ZERO)
+    {
+        return Err(ApiError::validation(
+            meta,
+            "amount_affected must be zero or greater.",
+            "amount_affected",
+        ));
+    }
     let mut transaction = state
         .pool
         .begin()
@@ -500,6 +520,16 @@ async fn create_void_refund(
         meta,
     )
     .await?;
+    if request
+        .reference_id
+        .is_some_and(|ref_id| Some(ref_id) != order_id && Some(ref_id) != invoice_id)
+    {
+        return Err(ApiError::validation(
+            meta,
+            "reference_id must match the referenced order or invoice.",
+            "reference_id",
+        ));
+    }
     if matches!(request.event_type.as_str(), "refund" | "invoice_void") && invoice_id.is_none() {
         return Err(ApiError::validation(
             meta,
@@ -510,9 +540,9 @@ async fn create_void_refund(
     if request.event_type == "invoice_void"
         && let Some(invoice_id) = invoice_id
     {
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE invoices SET is_deleted = TRUE, updated_by = $1, updated_at = NOW() \
-             WHERE id = $2 AND cafe_id = $3",
+             WHERE id = $2 AND cafe_id = $3 AND is_deleted = FALSE",
         )
         .bind(auth.user_id)
         .bind(invoice_id)
@@ -520,7 +550,11 @@ async fn create_void_refund(
         .execute(&mut *transaction)
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+        if updated.rows_affected() == 0 {
+            return Err(ApiError::conflict(meta));
+        }
     }
+    let actor_identity = auth.user_hash_id.to_string();
     let row = sqlx::query(
         r#"
         INSERT INTO void_refund_logs
@@ -544,7 +578,7 @@ async fn create_void_refund(
     .bind(&request.reason_code)
     .bind(&request.reason_label)
     .bind(&request.custom_notes)
-    .bind("authenticated-user")
+    .bind(&actor_identity)
     .bind(auth.user_id)
     .fetch_one(&mut *transaction)
     .await
@@ -723,6 +757,27 @@ async fn update_profile(
         _ => None,
     };
     if let Some((column, Some(text))) = statement {
+        let max_len = match column {
+            "bio" => 1000,
+            "avatar_url" => 500,
+            _ => 50,
+        };
+        if text.len() > max_len {
+            return Err(ApiError::validation(
+                meta,
+                "setting_value exceeds maximum allowed length.",
+                "setting_value",
+            ));
+        }
+        if column == "avatar_url"
+            && (!text.starts_with("https://") || text.chars().any(char::is_control))
+        {
+            return Err(ApiError::validation(
+                meta,
+                "avatar_url must use the https:// scheme.",
+                "setting_value",
+            ));
+        }
         let sql = format!(
             "UPDATE user_profiles SET {column} = $1, updated_at = NOW() WHERE user_id = $2"
         );
@@ -792,6 +847,9 @@ async fn get_business_profile(
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Response, ApiError> {
+    if !auth.has_permission("settings:read") && !auth.has_permission("settings:write") {
+        return Err(ApiError::forbidden(meta));
+    }
     let row = sqlx::query(
         r#"
         SELECT cafe_name, address_line1, city, state, pincode,
@@ -843,21 +901,26 @@ async fn update_business_profile(
         .as_str()
         .map(str::to_owned)
         .unwrap_or_else(|| value.to_string());
-    if !matches!(
-        key.as_str(),
-        "cafe_name"
-            | "address_line1"
-            | "city"
-            | "state"
-            | "pincode"
-            | "phone"
-            | "gst_number"
-            | "fssai_license"
-    ) {
+    let max_len = match key.as_str() {
+        "cafe_name" | "address_line1" => 200,
+        "city" | "state" => 100,
+        "pincode" => 20,
+        "phone" => 30,
+        "gst_number" | "fssai_license" => 50,
+        _ => {
+            return Err(ApiError::validation(
+                meta,
+                "setting_key is not a supported business profile field.",
+                "setting_key",
+            ));
+        }
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
         return Err(ApiError::validation(
             meta,
-            "setting_key is not a supported business profile field.",
-            "setting_key",
+            "setting_value length is out of bounds.",
+            "setting_value",
         ));
     }
     let mut transaction = state
@@ -868,7 +931,7 @@ async fn update_business_profile(
     let sql =
         format!("UPDATE business_profiles SET {key} = $1, updated_at = NOW() WHERE cafe_id = $2");
     sqlx::query(&sql)
-        .bind(text)
+        .bind(trimmed)
         .bind(auth.cafe_id)
         .execute(&mut *transaction)
         .await

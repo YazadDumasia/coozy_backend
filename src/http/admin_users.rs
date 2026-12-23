@@ -320,6 +320,17 @@ async fn update_user(
         .begin()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    auth::acquire_user_access_lock(&mut transaction, meta).await?;
+    let target_user_id = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM user_logins WHERE hash_id = $1 AND cafe_id = $2 FOR UPDATE",
+    )
+    .bind(user_hash_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    ensure_can_manage_target_user(&mut transaction, &auth, target_user_id, meta).await?;
     let row = sqlx::query(
         r#"
         UPDATE user_logins
@@ -431,6 +442,7 @@ async fn update_user_status(
     let was_active: bool = target
         .try_get("is_active")
         .map_err(|error| ApiError::internal(meta, error))?;
+    ensure_can_manage_target_user(&mut transaction, &auth, target_user_id, meta).await?;
 
     if !request.is_active && target_user_id == auth.user_id {
         return Err(ApiError::conflict(meta));
@@ -545,6 +557,7 @@ async fn replace_user_roles(
     let target_is_active: bool = target
         .try_get("is_active")
         .map_err(|error| ApiError::internal(meta, error))?;
+    ensure_can_manage_target_user(&mut transaction, &auth, target_user_id, meta).await?;
 
     let role_rows = sqlx::query(
         r#"
@@ -758,6 +771,7 @@ async fn replace_user_permissions(
     let target_is_active: bool = target
         .try_get("is_active")
         .map_err(|error| ApiError::internal(meta, error))?;
+    ensure_can_manage_target_user(&mut transaction, &auth, target_user_id, meta).await?;
 
     let permission_rows = sqlx::query(
         "SELECT id, name, description FROM permissions \
@@ -1031,6 +1045,86 @@ pub(super) async fn count_active_users_with_permission(
     .map_err(|error| ApiError::internal(meta, error))
 }
 
+async fn ensure_can_manage_target_user(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    auth: &AuthContext,
+    target_user_id: i64,
+    meta: RequestMeta,
+) -> Result<(), ApiError> {
+    if auth.has_role("superuser") {
+        return Ok(());
+    }
+    let target_roles = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT DISTINCT r.name
+        FROM roles r
+        WHERE r.id IN (
+            SELECT ur.role_id FROM user_roles ur WHERE ur.user_id = $1
+            UNION
+            SELECT u.role_id FROM user_logins u
+            WHERE u.id = $1 AND u.role_id IS NOT NULL
+        )
+        "#,
+    )
+    .bind(target_user_id)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let target_permissions = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT DISTINCT p.name
+        FROM permissions p
+        WHERE p.id IN (
+            SELECT rp.permission_id
+            FROM role_permissions rp
+            WHERE rp.role_id IN (
+                SELECT ur.role_id FROM user_roles ur WHERE ur.user_id = $1
+                UNION
+                SELECT u.role_id FROM user_logins u
+                WHERE u.id = $1 AND u.role_id IS NOT NULL
+            )
+            UNION
+            SELECT up.permission_id FROM user_permissions up WHERE up.user_id = $1
+        )
+        "#,
+    )
+    .bind(target_user_id)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    if !can_manage_target_account(auth, target_user_id, &target_roles, &target_permissions) {
+        return Err(ApiError::forbidden(meta));
+    }
+    Ok(())
+}
+
+fn can_manage_target_account(
+    auth: &AuthContext,
+    target_user_id: i64,
+    target_roles: &[String],
+    target_permissions: &[String],
+) -> bool {
+    if auth.has_role("superuser") {
+        return true;
+    }
+    let is_self = target_user_id == auth.user_id;
+    for role in target_roles {
+        let role_allowed = match role.as_str() {
+            "superuser" => false,
+            "owner" => is_self && auth.has_role("owner"),
+            "admin" => auth.has_role("owner") || (is_self && auth.has_role("admin")),
+            _ => rbac::can_assign_role(auth, role),
+        };
+        if !role_allowed {
+            return false;
+        }
+    }
+    target_permissions
+        .iter()
+        .all(|permission| auth.has_permission(permission))
+}
+
 fn map_user(
     row: &sqlx::postgres::PgRow,
     roles: Vec<String>,
@@ -1092,5 +1186,51 @@ mod tests {
         assert!(validate_role_ids(&[], meta()).is_err());
         assert!(validate_role_ids(&[1, 1], meta()).is_err());
         assert!(validate_role_ids(&[0], meta()).is_err());
+    }
+
+    fn auth_ctx(user_id: i64, role: &str, perms: &[&str]) -> AuthContext {
+        AuthContext::for_test(user_id, &[role], perms)
+    }
+
+    #[test]
+    fn manager_cannot_modify_owner_admin_or_higher_permission_accounts() {
+        let manager = auth_ctx(10, "manager", &["users:manage", "orders:read"]);
+        assert!(!can_manage_target_account(
+            &manager,
+            2,
+            &["owner".to_owned()],
+            &["users:manage".to_owned()],
+        ));
+        assert!(!can_manage_target_account(
+            &manager,
+            3,
+            &["admin".to_owned()],
+            &["users:manage".to_owned()],
+        ));
+        assert!(!can_manage_target_account(
+            &manager,
+            4,
+            &["staff".to_owned()],
+            &["financial:write".to_owned()],
+        ));
+        assert!(can_manage_target_account(
+            &manager,
+            5,
+            &["staff".to_owned()],
+            &["orders:read".to_owned()],
+        ));
+        let owner = auth_ctx(2, "owner", &["users:manage", "financial:write"]);
+        assert!(can_manage_target_account(
+            &owner,
+            2,
+            &["owner".to_owned()],
+            &["users:manage".to_owned()],
+        ));
+        assert!(!can_manage_target_account(
+            &owner,
+            1,
+            &["superuser".to_owned()],
+            &["system:admin".to_owned()],
+        ));
     }
 }

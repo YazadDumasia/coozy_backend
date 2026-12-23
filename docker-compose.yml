@@ -17,6 +17,9 @@ services:
 
   redis:
     image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${COOZY_REDIS_PASSWORD:?set COOZY_REDIS_PASSWORD}"]
+    environment:
+      REDISCLI_AUTH: ${COOZY_REDIS_PASSWORD:?set COOZY_REDIS_PASSWORD}
     ports:
       - "127.0.0.1:6379:6379"
     healthcheck:
@@ -39,10 +42,10 @@ services:
       COOZY__SERVER__HOST: 0.0.0.0
       COOZY__SERVER__PORT: 8080
       COOZY__DATABASE__URL: postgres://coozy:${COOZY_POSTGRES_PASSWORD:?set COOZY_POSTGRES_PASSWORD}@postgres:5432/coozy
-      COOZY__REDIS__URL: redis://redis:6379
+      COOZY__REDIS__URL: redis://:${COOZY_REDIS_PASSWORD:?set COOZY_REDIS_PASSWORD}@redis:6379
       COOZY__AUTH__JWT_SECRET: ${COOZY__AUTH__JWT_SECRET:?set COOZY__AUTH__JWT_SECRET}
-      COOZY__AUTH__JWT_ISSUER: coozy
-      COOZY__AUTH__JWT_AUDIENCE: coozy-client
+      COOZY__AUTH__JWT_ISSUER: coozy-backend
+      COOZY__AUTH__JWT_AUDIENCE: coozy-flutter
     ports:
       - "${COOZY_API_BIND_ADDRESS:-127.0.0.1}:8080:8080"
     init: true

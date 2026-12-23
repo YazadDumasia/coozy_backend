@@ -293,6 +293,7 @@ async fn rotate_key(
     let environment: String = old
         .try_get("environment")
         .map_err(|error| ApiError::internal(meta, error))?;
+    validate_scopes(&state, &auth, &scopes, meta).await?;
 
     let secret = generate_secret();
     let secret_hash = hash_secret(&secret);
@@ -441,10 +442,12 @@ pub(crate) async fn authenticate_api_key(
                c.cafe_id, c.environment
         FROM api_keys k
         JOIN api_clients c ON c.id = k.client_id
+        JOIN cafes cf ON cf.id = c.cafe_id
         WHERE k.public_id = $1
           AND k.secret_hash = $2
           AND k.revoked_at IS NULL
           AND (k.expires_at IS NULL OR k.expires_at > NOW())
+          AND cf.is_active = TRUE
         "#,
     )
     .bind(public_id)

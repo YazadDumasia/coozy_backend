@@ -76,12 +76,36 @@ struct OfflineOrderDeletion {
     hash_id: Uuid,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OfflineOrderUpdate {
+    hash_id: Uuid,
+    idempotency_key: Uuid,
+    table_hash_id: Option<Uuid>,
+    #[validate(length(max = 100))]
+    table_name: Option<String>,
+    customer_hash_id: Option<Uuid>,
+    #[validate(length(max = 150))]
+    customer_name: Option<String>,
+    #[validate(length(max = 30))]
+    phone_number: Option<String>,
+    #[validate(length(max = 10))]
+    iso_code: Option<String>,
+    reservation_hash_id: Option<Uuid>,
+    order_type: Option<String>,
+    #[validate(length(min = 1, max = 500))]
+    #[validate(nested)]
+    items: Vec<OfflineOrderItemPayload>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OfflineOrderItemPayload {
     menu_item_hash_id: Uuid,
     variation_hash_id: Option<Uuid>,
+    #[validate(range(min = 1, max = 100))]
     quantity: i32,
+    #[validate(length(max = 4000))]
     remarks: Option<String>,
     is_parcel: Option<bool>,
 }
@@ -422,6 +446,12 @@ pub(super) async fn apply_offline_order(
         })?;
         return delete_offline_order(state, meta, auth, deletion.hash_id).await;
     }
+    if operation == "UPDATE" {
+        let update: OfflineOrderUpdate = serde_json::from_value(payload).map_err(|_| {
+            ApiError::validation(meta, "Offline order update payload is invalid.", "orders")
+        })?;
+        return update_offline_order(state, meta, auth, update).await;
+    }
     if operation != "CREATE" {
         return Err(ApiError::conflict(meta));
     }
@@ -466,6 +496,233 @@ pub(super) async fn apply_offline_order(
     Ok(order_hash_id)
 }
 
+async fn update_offline_order(
+    state: AppState,
+    meta: RequestMeta,
+    auth: AuthContext,
+    update: OfflineOrderUpdate,
+) -> Result<Uuid, ApiError> {
+    require_write(&auth, meta)?;
+    validate_payload(&update, meta)?;
+    if update.items.is_empty() || update.items.len() > 500 {
+        return Err(ApiError::validation(
+            meta,
+            "An updated order must contain between 1 and 500 items.",
+            "items",
+        ));
+    }
+    let order_type = update.order_type.as_deref().unwrap_or("dine_in");
+    if !matches!(order_type, "dine_in" | "takeaway" | "delivery") {
+        return Err(ApiError::validation(
+            meta,
+            "order_type must be dine_in, takeaway, or delivery.",
+            "order_type",
+        ));
+    }
+    let request_hash = Sha256::digest(
+        serde_json::to_vec(&update).map_err(|error| ApiError::internal(meta, error))?,
+    )
+    .to_vec();
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    if let Some(record) =
+        lookup_idempotency(&mut transaction, auth.cafe_id, update.idempotency_key, meta).await?
+    {
+        if record.request_hash != request_hash {
+            return Err(ApiError::conflict(meta));
+        }
+        if record.state == "completed" {
+            transaction
+                .commit()
+                .await
+                .map_err(|error| ApiError::internal(meta, error))?;
+            return Ok(update.hash_id);
+        }
+        return Err(ApiError::conflict(meta));
+    }
+    insert_idempotency(
+        &mut transaction,
+        auth.cafe_id,
+        update.idempotency_key,
+        "order.update",
+        &request_hash,
+        meta,
+    )
+    .await?;
+
+    let order = sqlx::query(
+        r#"
+        SELECT id, status
+        FROM orders
+        WHERE cafe_id = $1 AND hash_id = $2 AND is_deleted = FALSE
+        FOR UPDATE
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(update.hash_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let Some(order) = order else {
+        return Err(ApiError::not_found(meta));
+    };
+    let order_id: i64 = order
+        .try_get("id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let status: String = order
+        .try_get("status")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    if matches!(status.as_str(), "completed" | "cancelled") {
+        return Err(ApiError::conflict(meta));
+    }
+    let has_invoice = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM invoices WHERE cafe_id = $1 AND order_id = $2 AND is_deleted = FALSE)",
+    )
+    .bind(auth.cafe_id)
+    .bind(order_id)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    if has_invoice {
+        return Err(ApiError::conflict(meta));
+    }
+    let table_id = resolve_optional_id(
+        &mut transaction,
+        auth.cafe_id,
+        "table_info",
+        update.table_hash_id,
+        "table_hash_id",
+        meta,
+    )
+    .await?;
+    let customer_id = resolve_optional_id(
+        &mut transaction,
+        auth.cafe_id,
+        "customers",
+        update.customer_hash_id,
+        "customer_hash_id",
+        meta,
+    )
+    .await?;
+    let reservation_id = resolve_optional_id(
+        &mut transaction,
+        auth.cafe_id,
+        "reservations",
+        update.reservation_hash_id,
+        "reservation_hash_id",
+        meta,
+    )
+    .await?;
+    restore_order_items_stock(&mut transaction, auth.cafe_id, order_id, true, meta).await?;
+    let mut subtotal = Decimal::ZERO;
+    let mut priced_items = Vec::with_capacity(update.items.len());
+    for item in &update.items {
+        if item.quantity < 1 || item.quantity > 100 {
+            return Err(ApiError::validation(
+                meta,
+                "Order item quantity must be between 1 and 100.",
+                "quantity",
+            ));
+        }
+        let priced = lock_and_price_item(
+            &mut transaction,
+            auth.cafe_id,
+            item.menu_item_hash_id,
+            item.variation_hash_id,
+            item.quantity,
+            meta,
+        )
+        .await?;
+        subtotal += priced.selling_price * Decimal::from(item.quantity);
+        priced_items.push(priced);
+    }
+    sqlx::query(
+        r#"
+        UPDATE orders
+        SET table_info_id = $1, table_name_text = $2, customer_id = $3,
+            customer_name = $4, phone_number = $5, iso_code = $6,
+            reservation_id = $7, order_type = $8, subtotal_amount = $9,
+            grand_total = $9, updated_by = $10, updated_at = NOW()
+        WHERE cafe_id = $11 AND id = $12
+        "#,
+    )
+    .bind(table_id)
+    .bind(&update.table_name)
+    .bind(customer_id)
+    .bind(&update.customer_name)
+    .bind(&update.phone_number)
+    .bind(&update.iso_code)
+    .bind(reservation_id)
+    .bind(order_type)
+    .bind(subtotal)
+    .bind(auth.user_id)
+    .bind(auth.cafe_id)
+    .bind(order_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    sqlx::query("DELETE FROM order_items WHERE cafe_id = $1 AND order_id = $2")
+        .bind(auth.cafe_id)
+        .bind(order_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    for (item, priced) in update.items.iter().zip(priced_items) {
+        sqlx::query(
+            r#"
+            INSERT INTO order_items
+                (cafe_id, order_id, item_id, menu_item_id, selected_variation_id,
+                 item_name, quantity, selling_price, cost_price, status,
+                 is_menu_item, remarks, is_parcel, placed_at, created_by, updated_by)
+            VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8, 'pending',
+                    TRUE, $9, $10, NOW(), $11, $11)
+            "#,
+        )
+        .bind(auth.cafe_id)
+        .bind(order_id)
+        .bind(priced.item_id)
+        .bind(priced.variation_id)
+        .bind(&priced.item_name)
+        .bind(item.quantity)
+        .bind(priced.selling_price)
+        .bind(priced.cost_price)
+        .bind(&item.remarks)
+        .bind(item.is_parcel.unwrap_or(false))
+        .bind(auth.user_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    }
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "order.offline_updated",
+        "order",
+        Some(update.hash_id),
+        meta,
+    )
+    .await?;
+    complete_idempotency(
+        &mut transaction,
+        auth.cafe_id,
+        update.idempotency_key,
+        StatusCode::OK.as_u16(),
+        &serde_json::json!({"hash_id": update.hash_id}),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "menu").await;
+    Ok(update.hash_id)
+}
+
 async fn delete_offline_order(
     state: AppState,
     meta: RequestMeta,
@@ -478,21 +735,34 @@ async fn delete_offline_order(
         .begin()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
-    let order_id = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM orders WHERE cafe_id = $1 AND hash_id = $2 FOR UPDATE",
+    let order_row = sqlx::query(
+        "SELECT id, is_deleted FROM orders WHERE cafe_id = $1 AND hash_id = $2 FOR UPDATE",
     )
     .bind(auth.cafe_id)
     .bind(hash_id)
     .fetch_optional(&mut *transaction)
     .await
     .map_err(|error| ApiError::internal(meta, error))?;
-    let Some(order_id) = order_id else {
+    let Some(order_row) = order_row else {
         transaction
             .commit()
             .await
             .map_err(|error| ApiError::internal(meta, error))?;
         return Ok(hash_id);
     };
+    let order_id: i64 = order_row
+        .try_get("id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let is_deleted: bool = order_row
+        .try_get("is_deleted")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    if is_deleted {
+        transaction
+            .commit()
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+        return Ok(hash_id);
+    }
     let has_invoice = sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM invoices WHERE cafe_id = $1 AND order_id = $2 AND is_deleted = FALSE)",
     )
@@ -504,6 +774,7 @@ async fn delete_offline_order(
     if has_invoice {
         return Err(ApiError::conflict(meta));
     }
+    restore_order_items_stock(&mut transaction, auth.cafe_id, order_id, false, meta).await?;
     sqlx::query(
         "UPDATE orders SET is_deleted = TRUE, updated_by = $1, updated_at = NOW() \
          WHERE cafe_id = $2 AND id = $3",
@@ -537,7 +808,75 @@ async fn delete_offline_order(
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "menu").await;
     Ok(hash_id)
+}
+
+async fn restore_order_items_stock(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    cafe_id: i64,
+    order_id: i64,
+    reject_active_kitchen: bool,
+    meta: RequestMeta,
+) -> Result<(), ApiError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT item_id, selected_variation_id, quantity, status
+        FROM order_items
+        WHERE cafe_id = $1 AND order_id = $2
+        ORDER BY id ASC
+        "#,
+    )
+    .bind(cafe_id)
+    .bind(order_id)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    for row in rows {
+        let status: String = row
+            .try_get("status")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        if reject_active_kitchen && matches!(status.as_str(), "preparing" | "ready" | "served") {
+            return Err(ApiError::conflict(meta));
+        }
+        let item_id: Option<i64> = row
+            .try_get("item_id")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        let variation_id: Option<i64> = row
+            .try_get("selected_variation_id")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        let quantity: i32 = row
+            .try_get("quantity")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        if quantity <= 0 {
+            continue;
+        }
+        let restore_qty = Decimal::from(quantity);
+        if let Some(var_id) = variation_id {
+            sqlx::query(
+                "UPDATE menu_item_variations SET stock_quantity = stock_quantity + $1 \
+                 WHERE cafe_id = $2 AND id = $3",
+            )
+            .bind(restore_qty)
+            .bind(cafe_id)
+            .bind(var_id)
+            .execute(&mut **transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+        } else if let Some(menu_id) = item_id {
+            sqlx::query(
+                "UPDATE menu_items SET stock_quantity = stock_quantity + $1 \
+                 WHERE cafe_id = $2 AND id = $3",
+            )
+            .bind(restore_qty)
+            .bind(cafe_id)
+            .bind(menu_id)
+            .execute(&mut **transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+        }
+    }
+    Ok(())
 }
 
 async fn add_order_item(

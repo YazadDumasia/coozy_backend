@@ -8,6 +8,7 @@ mod v006_user_management_indexes;
 mod v007_user_management_permission;
 mod v008_user_permissions;
 mod v009_sync_mutation_receipts;
+mod v010_sync_financial_operations;
 
 pub(crate) use runner::Migration;
 pub use runner::{CURRENT_SCHEMA_VERSION, run_migrations};
@@ -20,6 +21,7 @@ pub(crate) use v006_user_management_indexes::MIGRATION as USER_MANAGEMENT_INDEXE
 pub(crate) use v007_user_management_permission::MIGRATION as USER_MANAGEMENT_PERMISSION_MIGRATION;
 pub(crate) use v008_user_permissions::MIGRATION as USER_PERMISSIONS_MIGRATION;
 pub(crate) use v009_sync_mutation_receipts::MIGRATION as SYNC_MUTATION_RECEIPTS_MIGRATION;
+pub(crate) use v010_sync_financial_operations::MIGRATION as SYNC_FINANCIAL_OPERATIONS_MIGRATION;
 
 pub(crate) const MIGRATIONS: &[Migration] = &[
     MIGRATION,
@@ -31,4 +33,5 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     USER_MANAGEMENT_PERMISSION_MIGRATION,
     USER_PERMISSIONS_MIGRATION,
     SYNC_MUTATION_RECEIPTS_MIGRATION,
+    SYNC_FINANCIAL_OPERATIONS_MIGRATION,
 ];

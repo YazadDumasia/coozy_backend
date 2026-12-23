@@ -117,6 +117,308 @@ struct BatchToPersist {
     mutations: Vec<QueueMutation>,
 }
 
+async fn apply_generic_mutation(
+    state: &AppState,
+    meta: RequestMeta,
+    auth: &AuthContext,
+    entity_type: &str,
+    operation: &str,
+    record_hash_id: Option<Uuid>,
+    payload: Value,
+) -> Result<(), ApiError> {
+    require_sync_permission(auth, "sync:write", meta)?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    match (entity_type, operation) {
+        ("categories", "CREATE" | "UPDATE") => {
+            require_sync_permission(auth, "menu:write", meta)?;
+            let hash_id = payload
+                .get("hashId")
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<Uuid>().ok())
+                .or(record_hash_id)
+                .ok_or_else(|| ApiError::validation(meta, "hashId is required.", "hashId"))?;
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && value.len() <= 200)
+                .ok_or_else(|| {
+                    ApiError::validation(meta, "name must contain 1 to 200 characters.", "name")
+                })?;
+            let is_active = payload
+                .get("isActive")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let position = payload
+                .get("position")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .clamp(0, i32::MAX as i64) as i32;
+            sqlx::query(
+                r#"
+                INSERT INTO menu_categories
+                    (cafe_id, hash_id, name, is_active, position, created_by, updated_by)
+                VALUES ($1, $2, $3, $4, $5, $6, $6)
+                ON CONFLICT (cafe_id, name)
+                DO UPDATE SET is_active = EXCLUDED.is_active,
+                              position = EXCLUDED.position,
+                              updated_by = EXCLUDED.updated_by,
+                              updated_at = NOW()
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(hash_id)
+            .bind(name)
+            .bind(is_active)
+            .bind(position)
+            .bind(auth.user_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+        }
+        ("categories", "DELETE") => {
+            require_sync_permission(auth, "menu:write", meta)?;
+            let hash_id = record_hash_id.ok_or_else(|| {
+                ApiError::validation(meta, "recordHashId is required.", "recordHashId")
+            })?;
+            sqlx::query(
+                "UPDATE menu_categories SET is_active = FALSE, updated_by = $1, updated_at = NOW() \
+                 WHERE cafe_id = $2 AND hash_id = $3",
+            )
+            .bind(auth.user_id)
+            .bind(auth.cafe_id)
+            .bind(hash_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+            sqlx::query(
+                "INSERT INTO sync_tombstones (cafe_id, entity_type, record_hash_id) \
+                 VALUES ($1, 'categories', $2) ON CONFLICT DO NOTHING",
+            )
+            .bind(auth.cafe_id)
+            .bind(hash_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+        }
+        ("categories", "REORDER") => {
+            require_sync_permission(auth, "menu:write", meta)?;
+            let items = payload
+                .get("items")
+                .and_then(Value::as_array)
+                .ok_or_else(|| ApiError::validation(meta, "items are required.", "items"))?;
+            if items.len() > 1_000 {
+                return Err(ApiError::validation(
+                    meta,
+                    "Reorder payload exceeds 1000 items.",
+                    "items",
+                ));
+            }
+            for item in items {
+                let hash_id = item
+                    .get("hashId")
+                    .and_then(Value::as_str)
+                    .and_then(|value| value.parse::<Uuid>().ok())
+                    .ok_or_else(|| ApiError::validation(meta, "hashId is required.", "items"))?;
+                let position = item
+                    .get("position")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    .clamp(0, i32::MAX as i64) as i32;
+                sqlx::query(
+                    "UPDATE menu_categories SET position = $1, updated_by = $2, updated_at = NOW() \
+                     WHERE cafe_id = $3 AND hash_id = $4",
+                )
+                .bind(position)
+                .bind(auth.user_id)
+                .bind(auth.cafe_id)
+                .bind(hash_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| ApiError::internal(meta, error))?;
+            }
+        }
+        ("table_info", "CREATE" | "UPDATE") => {
+            require_sync_permission(auth, "tables:write", meta)?;
+            let hash_id = payload
+                .get("hashId")
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<Uuid>().ok())
+                .or(record_hash_id)
+                .ok_or_else(|| ApiError::validation(meta, "hashId is required.", "hashId"))?;
+            let table_no = payload
+                .get("tableNo")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && value.len() <= 100)
+                .ok_or_else(|| {
+                    ApiError::validation(
+                        meta,
+                        "tableNo must contain 1 to 100 characters.",
+                        "tableNo",
+                    )
+                })?;
+            let table_label = payload
+                .get("tableLabel")
+                .and_then(Value::as_str)
+                .filter(|value| value.len() <= 100);
+            let color = payload
+                .get("colorValue")
+                .and_then(Value::as_str)
+                .filter(|value| value.len() <= 40);
+            let position = payload
+                .get("sortOrderIndex")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .clamp(0, i32::MAX as i64) as i32;
+            let chairs = payload
+                .get("nosOfChairs")
+                .and_then(Value::as_i64)
+                .unwrap_or(2)
+                .clamp(1, i32::MAX as i64) as i32;
+            let is_active = payload
+                .get("isActive")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            sqlx::query(
+                r#"
+                INSERT INTO table_info
+                    (cafe_id, hash_id, table_label, table_no, color_value,
+                     sort_order_index, nos_of_chairs, is_active, created_by, updated_by)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
+                ON CONFLICT (cafe_id, table_no)
+                DO UPDATE SET table_label = EXCLUDED.table_label,
+                              color_value = EXCLUDED.color_value,
+                              sort_order_index = EXCLUDED.sort_order_index,
+                              nos_of_chairs = EXCLUDED.nos_of_chairs,
+                              is_active = EXCLUDED.is_active,
+                              updated_by = EXCLUDED.updated_by,
+                              updated_at = NOW()
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(hash_id)
+            .bind(table_label)
+            .bind(table_no)
+            .bind(color)
+            .bind(position)
+            .bind(chairs)
+            .bind(is_active)
+            .bind(auth.user_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+        }
+        ("table_info", "DELETE") => {
+            require_sync_permission(auth, "tables:write", meta)?;
+            let hash_id = record_hash_id.ok_or_else(|| {
+                ApiError::validation(meta, "recordHashId is required.", "recordHashId")
+            })?;
+            sqlx::query(
+                "UPDATE table_info SET is_active = FALSE, updated_by = $1, updated_at = NOW() \
+                 WHERE cafe_id = $2 AND hash_id = $3",
+            )
+            .bind(auth.user_id)
+            .bind(auth.cafe_id)
+            .bind(hash_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+            sqlx::query(
+                "INSERT INTO sync_tombstones (cafe_id, entity_type, record_hash_id) \
+                 VALUES ($1, 'table_info', $2) ON CONFLICT DO NOTHING",
+            )
+            .bind(auth.cafe_id)
+            .bind(hash_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+        }
+        ("customers", "CREATE" | "UPDATE") => {
+            require_sync_permission(auth, "customers:write", meta)?;
+            let hash_id = payload
+                .get("hashId")
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<Uuid>().ok())
+                .or(record_hash_id)
+                .ok_or_else(|| ApiError::validation(meta, "hashId is required.", "hashId"))?;
+            let phone = payload
+                .get("phoneNumber")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && value.len() <= 30)
+                .ok_or_else(|| {
+                    ApiError::validation(
+                        meta,
+                        "phoneNumber must contain 1 to 30 characters.",
+                        "phoneNumber",
+                    )
+                })?;
+            let name = payload
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|value| value.len() <= 150);
+            let iso = payload
+                .get("isoCode")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty() && value.len() <= 10)
+                .unwrap_or("+91");
+            let email = payload
+                .get("email")
+                .and_then(Value::as_str)
+                .filter(|value| value.len() <= 200);
+            sqlx::query(
+                r#"
+                INSERT INTO customers
+                    (cafe_id, hash_id, name, phone_number, iso_code, email, created_by)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (cafe_id, phone_number, iso_code)
+                DO UPDATE SET name = EXCLUDED.name,
+                              email = EXCLUDED.email,
+                              updated_at = NOW()
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(hash_id)
+            .bind(name)
+            .bind(phone)
+            .bind(iso)
+            .bind(email)
+            .bind(auth.user_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+        }
+        ("customers", "DELETE") => {
+            require_sync_permission(auth, "customers:write", meta)?;
+            let hash_id = record_hash_id.ok_or_else(|| {
+                ApiError::validation(meta, "recordHashId is required.", "recordHashId")
+            })?;
+            sqlx::query(
+                "INSERT INTO sync_tombstones (cafe_id, entity_type, record_hash_id) \
+                 VALUES ($1, 'customers', $2) ON CONFLICT DO NOTHING",
+            )
+            .bind(auth.cafe_id)
+            .bind(hash_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+        }
+        _ => {
+            return Err(ApiError::conflict(meta));
+        }
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(())
+}
+
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/api/v1/sync/snapshot", get(snapshot))
@@ -134,32 +436,147 @@ async fn snapshot(
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Response, ApiError> {
     require_sync_permission(&auth, "sync:read", meta)?;
-    let counts = sqlx::query(
-        r#"
-        SELECT
-          (SELECT COUNT(*) FROM menu_items WHERE cafe_id = $1) AS menu_items,
-          (SELECT COUNT(*) FROM table_info WHERE cafe_id = $1) AS tables,
-          (SELECT COUNT(*) FROM customers WHERE cafe_id = $1) AS customers,
-          (SELECT COUNT(*) FROM orders WHERE cafe_id = $1 AND is_deleted = FALSE) AS orders,
-          (SELECT COUNT(*) FROM inventory WHERE cafe_id = $1) AS inventory,
-          (SELECT COUNT(*) FROM walk_in_waitlist WHERE cafe_id = $1) AS waitlist
-        "#,
+    async fn json_array(
+        pool: &sqlx::PgPool,
+        cafe_id: i64,
+        meta: RequestMeta,
+        table_query: &str,
+    ) -> Result<Value, ApiError> {
+        let sql = format!(
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::jsonb FROM ({table_query}) t"
+        );
+        sqlx::query_scalar::<_, Value>(&sql)
+            .bind(cafe_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))
+    }
+    let table_info = json_array(
+        &state.pool,
+        auth.cafe_id,
+        meta,
+        "SELECT * FROM table_info WHERE cafe_id = $1",
     )
-    .bind(auth.cafe_id)
-    .fetch_one(&state.pool)
-    .await
-    .map_err(|error| ApiError::internal(meta, error))?;
+    .await?;
+    let categories = json_array(
+        &state.pool,
+        auth.cafe_id,
+        meta,
+        "SELECT * FROM menu_categories WHERE cafe_id = $1",
+    )
+    .await?;
+    let subcategories = json_array(
+        &state.pool,
+        auth.cafe_id,
+        meta,
+        "SELECT s.* FROM menu_subcategories s JOIN menu_categories c ON c.id = s.category_id WHERE c.cafe_id = $1",
+    )
+    .await?;
+    let menu_items = json_array(
+        &state.pool,
+        auth.cafe_id,
+        meta,
+        "SELECT * FROM menu_items WHERE cafe_id = $1",
+    )
+    .await?;
+    let menu_item_variations = json_array(
+        &state.pool,
+        auth.cafe_id,
+        meta,
+        "SELECT v.* FROM menu_item_variations v JOIN menu_items i ON i.id = v.menu_item_id WHERE i.cafe_id = $1",
+    )
+    .await?;
+    let customers = json_array(
+        &state.pool,
+        auth.cafe_id,
+        meta,
+        "SELECT * FROM customers WHERE cafe_id = $1",
+    )
+    .await?;
+    let inventory = json_array(
+        &state.pool,
+        auth.cafe_id,
+        meta,
+        "SELECT * FROM inventory WHERE cafe_id = $1",
+    )
+    .await?;
+    let orders = json_array(
+        &state.pool,
+        auth.cafe_id,
+        meta,
+        "SELECT * FROM orders WHERE cafe_id = $1 AND is_deleted = FALSE",
+    )
+    .await?;
+    let order_items = json_array(
+        &state.pool,
+        auth.cafe_id,
+        meta,
+        "SELECT oi.* FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE oi.cafe_id = $1 AND o.is_deleted = FALSE",
+    )
+    .await?;
+    let invoices = json_array(
+        &state.pool,
+        auth.cafe_id,
+        meta,
+        "SELECT * FROM invoices WHERE cafe_id = $1 AND is_deleted = FALSE",
+    )
+    .await?;
+    let invoice_items = json_array(
+        &state.pool,
+        auth.cafe_id,
+        meta,
+        "SELECT ii.* FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE ii.cafe_id = $1 AND i.is_deleted = FALSE",
+    )
+    .await?;
+    let payment_methods = json_array(
+        &state.pool,
+        auth.cafe_id,
+        meta,
+        "SELECT * FROM payment_methods WHERE cafe_id = $1",
+    )
+    .await?;
+    let payment_modes = json_array(
+        &state.pool,
+        auth.cafe_id,
+        meta,
+        "SELECT * FROM payment_modes WHERE cafe_id = $1",
+    )
+    .await?;
+    let waitlist = json_array(
+        &state.pool,
+        auth.cafe_id,
+        meta,
+        "SELECT * FROM walk_in_waitlist WHERE cafe_id = $1",
+    )
+    .await?;
+    let array_len = |value: &Value| value.as_array().map_or(0, Vec::len);
     Ok(success(
         meta,
         StatusCode::OK,
         "Synchronization snapshot retrieved successfully.",
         serde_json::json!({
-            "menu_items": counts.try_get::<i64, _>("menu_items").map_err(|error| ApiError::internal(meta, error))?,
-            "tables": counts.try_get::<i64, _>("tables").map_err(|error| ApiError::internal(meta, error))?,
-            "customers": counts.try_get::<i64, _>("customers").map_err(|error| ApiError::internal(meta, error))?,
-            "orders": counts.try_get::<i64, _>("orders").map_err(|error| ApiError::internal(meta, error))?,
-            "inventory": counts.try_get::<i64, _>("inventory").map_err(|error| ApiError::internal(meta, error))?,
-            "waitlist": counts.try_get::<i64, _>("waitlist").map_err(|error| ApiError::internal(meta, error))?,
+            "table_info": table_info,
+            "categories": categories,
+            "subcategories": subcategories,
+            "menu_items": menu_items,
+            "menu_item_variations": menu_item_variations,
+            "customers": customers,
+            "inventory": inventory,
+            "orders": orders,
+            "order_items": order_items,
+            "invoices": invoices,
+            "invoice_items": invoice_items,
+            "payment_methods": payment_methods,
+            "payment_modes": payment_modes,
+            "waitlist": waitlist,
+            "counts": {
+                "tables": array_len(&table_info),
+                "menu_items": array_len(&menu_items),
+                "customers": array_len(&customers),
+                "orders": array_len(&orders),
+                "inventory": array_len(&inventory),
+                "waitlist": array_len(&waitlist),
+            },
             "server_time": chrono::Utc::now()
         }),
     ))
@@ -207,26 +624,39 @@ async fn batch_mutations(
     let client_timestamp = request.client_timestamp.to_rfc3339();
     let device_name = request.device_id.clone();
     let batch_id = request.batch_id.clone();
+    let mutations_to_apply = request
+        .mutations
+        .iter()
+        .map(|mutation| {
+            (
+                mutation.mutation_id,
+                mutation.entity_type.clone(),
+                mutation.operation.clone(),
+                mutation.record_hash_id,
+                mutation.payload.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
     let mutations = request
         .mutations
-        .into_iter()
+        .iter()
         .map(|mutation| {
             let payload = serde_json::json!({
                 "mutationId": mutation.mutation_id,
                 "createdAt": mutation.created_at,
                 "clientTimestamp": client_timestamp,
-                "payload": mutation.payload
+                "payload": mutation.payload.clone()
             });
             QueueMutation {
                 mutation_id: Some(mutation.mutation_id),
-                entity_type: mutation.entity_type,
-                operation: mutation.operation,
+                entity_type: mutation.entity_type.clone(),
+                operation: mutation.operation.clone(),
                 record_hash_id: mutation.record_hash_id,
                 payload,
             }
         })
         .collect();
-    batch_request(
+    let is_new_chunk = batch_request(
         state.clone(),
         meta,
         auth.clone(),
@@ -248,26 +678,67 @@ async fn batch_mutations(
     .fetch_one(&state.pool)
     .await
     .map_err(|error| ApiError::internal(meta, error))?;
-    let failures = mutation_ids
-        .iter()
-        .map(|mutation_id| {
-            update_sync_queue_item(
+    let mut processed_mutation_ids = Vec::new();
+    let mut failures = Vec::new();
+    if is_new_chunk {
+        for (mutation_id, entity_type, operation, record_hash_id, payload) in mutations_to_apply {
+            match apply_generic_mutation(
                 &state,
-                auth.cafe_id,
-                auth.user_id,
-                device_row_id,
-                Some(*mutation_id),
-                &batch_id,
-                1,
-                None,
-                "FAILED",
-                Some("This mutation type is not yet supported for online application."),
                 meta,
+                &auth,
+                &entity_type,
+                &operation,
+                record_hash_id,
+                payload,
             )
-        })
-        .collect::<Vec<_>>();
-    for result in failures {
-        result.await?;
+            .await
+            {
+                Ok(()) => {
+                    processed_mutation_ids.push(mutation_id);
+                    update_sync_queue_item(
+                        &state,
+                        auth.cafe_id,
+                        auth.user_id,
+                        device_row_id,
+                        Some(mutation_id),
+                        &batch_id,
+                        1,
+                        record_hash_id,
+                        "COMPLETED",
+                        None,
+                        meta,
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    let (code, message) = error.sync_failure();
+                    failures.push(serde_json::json!({
+                        "mutationId": mutation_id,
+                        "recordHashId": record_hash_id,
+                        "code": code,
+                        "message": message
+                    }));
+                    update_sync_queue_item(
+                        &state,
+                        auth.cafe_id,
+                        auth.user_id,
+                        device_row_id,
+                        Some(mutation_id),
+                        &batch_id,
+                        1,
+                        record_hash_id,
+                        "FAILED",
+                        Some(message),
+                        meta,
+                    )
+                    .await?;
+                }
+            }
+        }
+    } else {
+        (processed_mutation_ids, failures, _) =
+            load_existing_chunk_results(&state, auth.cafe_id, device_row_id, &batch_id, 1, meta)
+                .await?;
     }
 
     Ok(success(
@@ -277,14 +748,10 @@ async fn batch_mutations(
         serde_json::json!({
             "batchId": request.batch_id,
             "totalCount": mutation_ids.len(),
-            "successCount": 0,
-            "failureCount": mutation_ids.len(),
-            "processedMutationIds": [],
-            "failures": mutation_ids.iter().map(|mutation_id| serde_json::json!({
-                "mutationId": mutation_id,
-                "code": "UNSUPPORTED_MUTATION",
-                "message": "This mutation type is not yet supported for online application."
-            })).collect::<Vec<_>>()
+            "successCount": processed_mutation_ids.len(),
+            "failureCount": failures.len(),
+            "processedMutationIds": processed_mutation_ids,
+            "failures": failures
         }),
     ))
 }
@@ -386,7 +853,7 @@ async fn batch_chunk(
     let device_name = request.device_id.clone();
     let chunk_index = request.chunk_index;
     let mutation_ids = request.mutation_ids.clone();
-    batch_request(
+    let is_new_chunk = batch_request(
         state.clone(),
         meta,
         auth.clone(),
@@ -412,97 +879,110 @@ async fn batch_chunk(
     let mut processed_mutation_ids = Vec::new();
     let mut failures = Vec::new();
     let mut processed_record_hash_ids = Vec::new();
-    for (index, payload) in records.iter().enumerate() {
-        let mutation_id = mutation_ids
-            .as_ref()
-            .and_then(|ids| ids.get(index))
-            .copied();
-        let record_hash_id = payload
-            .get("hashId")
-            .and_then(Value::as_str)
-            .and_then(|value| value.parse::<Uuid>().ok());
-        let operation = payload
-            .get("syncOperation")
-            .and_then(Value::as_str)
-            .unwrap_or("CREATE");
-        let result = if batch_type == "orders" {
-            let mut order_payload = payload.clone();
-            if let Some(object) = order_payload.as_object_mut() {
-                object.remove("syncOperation");
-            }
-            super::orders::apply_offline_order(
-                state.clone(),
-                meta,
-                auth.clone(),
-                operation,
-                order_payload,
-            )
-            .await
-            .map(Some)
-        } else {
-            let mut invoice_payload = payload.clone();
-            if let Some(object) = invoice_payload.as_object_mut() {
-                object.remove("syncOperation");
-            }
-            super::financial::apply_offline_invoice(
-                state.clone(),
-                meta,
-                auth.clone(),
-                operation,
-                invoice_payload,
-            )
-            .await
-            .map(Some)
-        };
-        match result {
-            Ok(hash_id) => {
-                if let Some(hash_id) = hash_id {
-                    processed_record_hash_ids.push(hash_id);
+    if is_new_chunk {
+        for (index, payload) in records.iter().enumerate() {
+            let mutation_id = mutation_ids
+                .as_ref()
+                .and_then(|ids| ids.get(index))
+                .copied();
+            let record_hash_id = payload
+                .get("hashId")
+                .and_then(Value::as_str)
+                .and_then(|value| value.parse::<Uuid>().ok());
+            let operation = payload
+                .get("syncOperation")
+                .and_then(Value::as_str)
+                .unwrap_or("CREATE");
+            let result = if batch_type == "orders" {
+                let mut order_payload = payload.clone();
+                if let Some(object) = order_payload.as_object_mut() {
+                    object.remove("syncOperation");
                 }
-                if let Some(mutation_id) = mutation_id {
-                    processed_mutation_ids.push(mutation_id);
-                }
-                update_sync_queue_item(
-                    &state,
-                    auth.cafe_id,
-                    auth.user_id,
-                    device_row_id,
-                    mutation_id,
-                    &batch_session_id,
-                    chunk_index,
-                    record_hash_id,
-                    "COMPLETED",
-                    None,
+                super::orders::apply_offline_order(
+                    state.clone(),
                     meta,
+                    auth.clone(),
+                    operation,
+                    order_payload,
                 )
-                .await?;
-            }
-            Err(error) => {
-                let (code, message) = error.sync_failure();
-                if let Some(mutation_id) = mutation_id {
-                    failures.push(serde_json::json!({
-                        "mutationId": mutation_id,
-                        "recordHashId": record_hash_id,
-                        "code": code,
-                        "message": message,
-                    }));
+                .await
+                .map(Some)
+            } else {
+                let mut invoice_payload = payload.clone();
+                if let Some(object) = invoice_payload.as_object_mut() {
+                    object.remove("syncOperation");
                 }
-                update_sync_queue_item(
-                    &state,
-                    auth.cafe_id,
-                    auth.user_id,
-                    device_row_id,
-                    mutation_id,
-                    &batch_session_id,
-                    chunk_index,
-                    record_hash_id,
-                    "FAILED",
-                    Some(message),
+                super::financial::apply_offline_invoice(
+                    state.clone(),
                     meta,
+                    auth.clone(),
+                    operation,
+                    invoice_payload,
                 )
-                .await?;
+                .await
+                .map(Some)
+            };
+            match result {
+                Ok(hash_id) => {
+                    if let Some(hash_id) = hash_id {
+                        processed_record_hash_ids.push(hash_id);
+                    }
+                    if let Some(mutation_id) = mutation_id {
+                        processed_mutation_ids.push(mutation_id);
+                    }
+                    update_sync_queue_item(
+                        &state,
+                        auth.cafe_id,
+                        auth.user_id,
+                        device_row_id,
+                        mutation_id,
+                        &batch_session_id,
+                        chunk_index,
+                        record_hash_id,
+                        "COMPLETED",
+                        None,
+                        meta,
+                    )
+                    .await?;
+                }
+                Err(error) => {
+                    let (code, message) = error.sync_failure();
+                    if let Some(mutation_id) = mutation_id {
+                        failures.push(serde_json::json!({
+                            "mutationId": mutation_id,
+                            "recordHashId": record_hash_id,
+                            "code": code,
+                            "message": message,
+                        }));
+                    }
+                    update_sync_queue_item(
+                        &state,
+                        auth.cafe_id,
+                        auth.user_id,
+                        device_row_id,
+                        mutation_id,
+                        &batch_session_id,
+                        chunk_index,
+                        record_hash_id,
+                        "FAILED",
+                        Some(message),
+                        meta,
+                    )
+                    .await?;
+                }
             }
         }
+    } else {
+        (processed_mutation_ids, failures, processed_record_hash_ids) =
+            load_existing_chunk_results(
+                &state,
+                auth.cafe_id,
+                device_row_id,
+                &batch_session_id,
+                chunk_index,
+                meta,
+            )
+            .await?;
     }
 
     let mut response_data = serde_json::json!({
@@ -534,7 +1014,7 @@ async fn batch_request(
     meta: RequestMeta,
     auth: AuthContext,
     batch: BatchToPersist,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let BatchToPersist {
         device_name,
         batch_name,
@@ -597,17 +1077,20 @@ async fn batch_request(
     if saved_type != batch_type || saved_total_chunks != total_chunks {
         return Err(ApiError::conflict(meta));
     }
-    if !received_chunks.contains(&chunk_index) {
+    let is_new_chunk = !received_chunks.contains(&chunk_index);
+    if is_new_chunk {
         let mut updated_chunks = received_chunks;
         updated_chunks.push(chunk_index);
         for mutation in mutations {
-            if !matches!(
+            let allowed_op = matches!(
                 mutation.operation.as_str(),
                 "CREATE" | "UPDATE" | "DELETE" | "REORDER"
-            ) {
+            ) || (mutation.entity_type == "invoices"
+                && matches!(mutation.operation.as_str(), "VOID" | "REFUND"));
+            if !allowed_op {
                 return Err(ApiError::validation(
                     meta,
-                    "operation must be CREATE, UPDATE, DELETE, or REORDER.",
+                    "operation must be CREATE, UPDATE, DELETE, REORDER, or VOID/REFUND for invoices.",
                     "operation",
                 ));
             }
@@ -667,7 +1150,58 @@ async fn batch_request(
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
-    Ok(())
+    Ok(is_new_chunk)
+}
+
+async fn load_existing_chunk_results(
+    state: &AppState,
+    cafe_id: i64,
+    device_row_id: i64,
+    batch_id: &str,
+    chunk_index: i32,
+    meta: RequestMeta,
+) -> Result<(Vec<i64>, Vec<Value>, Vec<Uuid>), ApiError> {
+    let rows = sqlx::query_as::<_, (Option<i64>, Option<Uuid>, String, Option<String>)>(
+        r#"
+        SELECT source_mutation_id, record_hash_id, status, last_error
+        FROM sync_queue
+        WHERE cafe_id = $1
+          AND source_device_id = $2
+          AND source_batch_id = $3
+          AND source_chunk_index = $4
+        ORDER BY id ASC
+        "#,
+    )
+    .bind(cafe_id)
+    .bind(device_row_id)
+    .bind(batch_id)
+    .bind(chunk_index)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let mut processed_mutation_ids = Vec::new();
+    let mut failures = Vec::new();
+    let mut processed_record_hash_ids = Vec::new();
+    for (mutation_id, record_hash_id, status, last_error) in rows {
+        if status == "COMPLETED" {
+            if let Some(id) = mutation_id {
+                processed_mutation_ids.push(id);
+            }
+            if let Some(hash_id) = record_hash_id {
+                processed_record_hash_ids.push(hash_id);
+            }
+        } else if status == "FAILED"
+            && let Some(id) = mutation_id
+        {
+            failures.push(serde_json::json!({
+                "mutationId": id,
+                "recordHashId": record_hash_id,
+                "code": "SYNC_APPLY_FAILED",
+                "message": last_error.unwrap_or_else(|| "Mutation failed.".to_owned()),
+            }));
+        }
+    }
+    Ok((processed_mutation_ids, failures, processed_record_hash_ids))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -732,25 +1266,43 @@ async fn pull(
     Query(query): Query<DeviceQuery>,
 ) -> Result<Response, ApiError> {
     require_sync_permission(&auth, "sync:read", meta)?;
-    let _ = (&query._device_id, &query._entity_type);
     let cursor = query.cursor.unwrap_or_else(|| {
         chrono::DateTime::<chrono::Utc>::from_timestamp(-1, 0).unwrap_or_else(chrono::Utc::now)
     });
-    let rows = sqlx::query(
-        r#"
-        SELECT id, entity_type, operation, record_hash_id, payload,
-               created_at, retry_count, status
-        FROM sync_queue
-        WHERE cafe_id = $1 AND created_at > $2
-        ORDER BY created_at ASC
-        LIMIT 500
-        "#,
-    )
-    .bind(auth.cafe_id)
-    .bind(cursor)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|error| ApiError::internal(meta, error))?;
+    let rows = if let Some(entity_type) = &query._entity_type {
+        sqlx::query(
+            r#"
+            SELECT id, entity_type, operation, record_hash_id, payload,
+                   created_at, retry_count, status
+            FROM sync_queue
+            WHERE cafe_id = $1 AND created_at > $2 AND entity_type = $3
+            ORDER BY created_at ASC
+            LIMIT 500
+            "#,
+        )
+        .bind(auth.cafe_id)
+        .bind(cursor)
+        .bind(entity_type)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?
+    } else {
+        sqlx::query(
+            r#"
+            SELECT id, entity_type, operation, record_hash_id, payload,
+                   created_at, retry_count, status
+            FROM sync_queue
+            WHERE cafe_id = $1 AND created_at > $2
+            ORDER BY created_at ASC
+            LIMIT 500
+            "#,
+        )
+        .bind(auth.cafe_id)
+        .bind(cursor)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?
+    };
     let items = rows
         .iter()
         .map(|row| {
@@ -766,11 +1318,59 @@ async fn pull(
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()
         .map_err(|error| ApiError::internal(meta, error))?;
+    let tombstones = if let Some(entity_type) = &query._entity_type {
+        sqlx::query(
+            r#"
+            SELECT entity_type, record_hash_id, deleted_at
+            FROM sync_tombstones
+            WHERE cafe_id = $1 AND deleted_at > $2 AND entity_type = $3
+            ORDER BY deleted_at ASC
+            LIMIT 500
+            "#,
+        )
+        .bind(auth.cafe_id)
+        .bind(cursor)
+        .bind(entity_type)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?
+    } else {
+        sqlx::query(
+            r#"
+            SELECT entity_type, record_hash_id, deleted_at
+            FROM sync_tombstones
+            WHERE cafe_id = $1 AND deleted_at > $2
+            ORDER BY deleted_at ASC
+            LIMIT 500
+            "#,
+        )
+        .bind(auth.cafe_id)
+        .bind(cursor)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?
+    };
+    let tombstone_items = tombstones
+        .iter()
+        .map(|row| {
+            Ok(serde_json::json!({
+                "entity_type": row.try_get::<String, _>("entity_type")?,
+                "record_hash_id": row.try_get::<Uuid, _>("record_hash_id")?,
+                "deleted_at": row.try_get::<chrono::DateTime<chrono::Utc>, _>("deleted_at")?
+            }))
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()
+        .map_err(|error| ApiError::internal(meta, error))?;
     Ok(success(
         meta,
         StatusCode::OK,
         "Incremental synchronization data retrieved successfully.",
-        serde_json::json!({"items": items, "server_time": chrono::Utc::now()}),
+        serde_json::json!({
+            "items": items,
+            "tombstones": tombstone_items,
+            "cursor": chrono::Utc::now(),
+            "server_time": chrono::Utc::now()
+        }),
     ))
 }
 
@@ -809,13 +1409,15 @@ async fn push(
     .await
     .map_err(|error| ApiError::internal(meta, error))?;
     for mutation in request.mutations {
-        if !matches!(
+        let allowed_op = matches!(
             mutation.operation.as_str(),
             "CREATE" | "UPDATE" | "DELETE" | "REORDER"
-        ) {
+        ) || (mutation.entity_type == "invoices"
+            && matches!(mutation.operation.as_str(), "VOID" | "REFUND"));
+        if !allowed_op {
             return Err(ApiError::validation(
                 meta,
-                "operation must be CREATE, UPDATE, DELETE, or REORDER.",
+                "operation must be CREATE, UPDATE, DELETE, REORDER, or VOID/REFUND for invoices.",
                 "operation",
             ));
         }

@@ -116,6 +116,14 @@ struct RequestActor {
 pub fn router(state: AppState, max_body_bytes: usize) -> Router {
     let failure_logging_state = state.clone();
     let rate_limit_state = state.clone();
+    let protected_observability = Router::new()
+        .route("/api/v1/openapi.json", get(openapi))
+        .route("/swagger-ui", get(swagger_ui))
+        .route("/metrics", get(metrics))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::authenticate,
+        ));
     Router::new()
         .merge(auth::routes(state.clone()))
         .merge(admin_users::routes(state.clone()))
@@ -131,13 +139,11 @@ pub fn router(state: AppState, max_body_bytes: usize) -> Router {
         .merge(operations::routes(state.clone()))
         .merge(reports::routes(state.clone()))
         .merge(sync::routes(state.clone()))
-        .merge(websocket::routes())
+        .merge(websocket::routes(state.clone()))
         .merge(remaining::routes(state.clone()))
+        .merge(protected_observability)
         .route("/healthz", get(liveness))
         .route("/readyz", get(readiness))
-        .route("/api/v1/openapi.json", get(openapi))
-        .route("/swagger-ui", get(swagger_ui))
-        .route("/metrics", get(metrics))
         .fallback(not_found)
         .with_state(state)
         .layer(
@@ -200,7 +206,7 @@ async fn enforce_rate_limit(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    if matches!(path, "/healthz" | "/readyz") || request.method() == Method::OPTIONS {
+    if path == "/healthz" || request.method() == Method::OPTIONS {
         return next.run(request).await;
     }
 
@@ -218,7 +224,7 @@ async fn enforce_rate_limit(
         .map(|remote_addr| {
             trusted_client_ip(
                 remote_addr.ip(),
-                request.headers().get("x-forwarded-for"),
+                request.headers().get_all("x-forwarded-for"),
                 &state.trusted_proxy_ips,
             )
         })
@@ -270,26 +276,30 @@ async fn enforce_rate_limit(
     response
 }
 
-fn trusted_client_ip(
+fn trusted_client_ip<'a>(
     remote_ip: IpAddr,
-    forwarded_for: Option<&HeaderValue>,
+    forwarded_for: impl IntoIterator<Item = &'a HeaderValue>,
     trusted_proxy_ips: &HashSet<IpAddr>,
 ) -> IpAddr {
     if !trusted_proxy_ips.contains(&remote_ip) {
         return remote_ip;
     }
 
-    let Some(forwarded_for) = forwarded_for.and_then(|value| value.to_str().ok()) else {
+    let mut forwarded_ips = Vec::new();
+    for header in forwarded_for {
+        let Ok(raw) = header.to_str() else {
+            return remote_ip;
+        };
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let Ok(ip) = part.parse::<IpAddr>() else {
+                return remote_ip;
+            };
+            forwarded_ips.push(ip);
+        }
+    }
+    if forwarded_ips.is_empty() {
         return remote_ip;
-    };
-    let forwarded_ips = forwarded_for
-        .split(',')
-        .map(str::trim)
-        .map(str::parse::<IpAddr>)
-        .collect::<Result<Vec<_>, _>>();
-    let Ok(forwarded_ips) = forwarded_ips else {
-        return remote_ip;
-    };
+    }
 
     forwarded_ips
         .into_iter()
@@ -675,7 +685,9 @@ async fn normalize_framework_errors(request: Request<Body>, next: Next) -> Respo
         if !is_standard_json
             && matches!(
                 response.status(),
-                StatusCode::BAD_REQUEST | StatusCode::UNSUPPORTED_MEDIA_TYPE
+                StatusCode::BAD_REQUEST
+                    | StatusCode::UNSUPPORTED_MEDIA_TYPE
+                    | StatusCode::UNPROCESSABLE_ENTITY
             )
         {
             return ApiError::malformed_request(meta).into_response();
@@ -791,12 +803,18 @@ mod tests {
         let forwarded = HeaderValue::from_static("198.51.100.7, 10.0.0.2");
 
         assert_eq!(
-            trusted_client_ip(proxy, Some(&forwarded), &trusted_proxies),
+            trusted_client_ip(proxy, [&forwarded], &trusted_proxies),
             client
         );
         assert_eq!(
-            trusted_client_ip(direct_peer, Some(&forwarded), &trusted_proxies),
+            trusted_client_ip(direct_peer, [&forwarded], &trusted_proxies),
             direct_peer
+        );
+        let first_hdr = HeaderValue::from_static("198.51.100.7");
+        let second_hdr = HeaderValue::from_static("10.0.0.2");
+        assert_eq!(
+            trusted_client_ip(proxy, [&first_hdr, &second_hdr], &trusted_proxies),
+            client
         );
     }
 
