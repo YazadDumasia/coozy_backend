@@ -563,6 +563,7 @@ fn require_key_permission(auth: &AuthContext, meta: RequestMeta) -> Result<(), A
     }
 }
 
+#[allow(dead_code)]
 fn should_emit_api_key_alert(attempts: u64) -> bool {
     attempts == 10
 }

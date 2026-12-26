@@ -66,7 +66,9 @@ pub struct AppState {
     max_in_flight_requests: usize,
     request_timeout_seconds: u64,
     sync_snapshot_row_limit: i64,
+    #[allow(dead_code)]
     max_report_days: i64,
+    #[allow(dead_code)]
     failure_log_retention_days: u32,
 }
 
@@ -792,6 +794,7 @@ async fn http_concurrency_and_timeout(
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn should_preserve_inner_ratelimit(
     existing: &axum::http::HeaderMap,
     outer_remaining: u64,

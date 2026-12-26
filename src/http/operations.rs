@@ -148,7 +148,9 @@ async fn list_employees(
     ))
 }
 
+#[allow(dead_code)]
 const CHECK_IN_STATUS: i16 = 0;
+#[allow(dead_code)]
 const CHECK_OUT_STATUS: i16 = 0;
 
 async fn check_in(

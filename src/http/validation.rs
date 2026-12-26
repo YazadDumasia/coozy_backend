@@ -4,12 +4,15 @@ use rust_decimal::Decimal;
 
 use crate::error::{ApiError, RequestMeta};
 
+#[allow(dead_code)]
 pub(super) const MAX_MONEY_DECIMAL_STR: &str = "9999999999.99";
 
+#[allow(dead_code)]
 pub(super) fn max_money_decimal() -> Decimal {
     Decimal::from_str(MAX_MONEY_DECIMAL_STR).expect("MAX_MONEY_DECIMAL_STR is valid")
 }
 
+#[allow(dead_code)]
 pub(super) fn validate_non_negative_decimal(
     meta: RequestMeta,
     field: &'static str,
@@ -25,6 +28,7 @@ pub(super) fn validate_non_negative_decimal(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(super) fn validate_positive_decimal(
     meta: RequestMeta,
     field: &'static str,
@@ -64,6 +68,7 @@ pub(super) fn trim_non_empty(
     Ok(trimmed.to_owned())
 }
 
+#[allow(dead_code)]
 pub(super) fn validate_https_url(
     meta: RequestMeta,
     field: &'static str,

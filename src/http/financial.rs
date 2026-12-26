@@ -1169,6 +1169,7 @@ async fn calculate(
     })
 }
 
+#[allow(dead_code)]
 fn validate_offline_invoice_mutation(
     operation: &str,
     payload: &OfflineInvoiceMutationPayload,
@@ -1197,25 +1198,25 @@ fn validate_offline_invoice_mutation(
                 100,
             )?;
             super::validation::validate_positive_decimal(meta, "amount", tender.amount)?;
-            if let Some(reference) = &tender.transaction_reference {
-                if reference.chars().count() > 255 {
-                    return Err(ApiError::validation(
-                        meta,
-                        "transactionReference must not exceed 255 characters.",
-                        "transactionReference",
-                    ));
-                }
+            if let Some(reference) = &tender.transaction_reference
+                && reference.chars().count() > 255
+            {
+                return Err(ApiError::validation(
+                    meta,
+                    "transactionReference must not exceed 255 characters.",
+                    "transactionReference",
+                ));
             }
         }
     }
-    if let Some(reason) = &payload.reason {
-        if reason.chars().count() > 500 {
-            return Err(ApiError::validation(
-                meta,
-                "reason must not exceed 500 characters.",
-                "reason",
-            ));
-        }
+    if let Some(reason) = &payload.reason
+        && reason.chars().count() > 500
+    {
+        return Err(ApiError::validation(
+            meta,
+            "reason must not exceed 500 characters.",
+            "reason",
+        ));
     }
     Ok(())
 }
