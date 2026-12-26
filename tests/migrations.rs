@@ -104,7 +104,7 @@ async fn clean_schema_initializes_and_reruns_without_duplicate_migrations()
                 );
                 assert_eq!(role_count, 8, "all specified role variants must be seeded");
                 assert_eq!(
-                    migration_count, 10,
+                    migration_count, 11,
                     "rerunning must not apply the migration twice"
                 );
                 assert_eq!(

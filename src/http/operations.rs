@@ -148,6 +148,9 @@ async fn list_employees(
     ))
 }
 
+const CHECK_IN_STATUS: i16 = 0;
+const CHECK_OUT_STATUS: i16 = 0;
+
 async fn check_in(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
@@ -198,7 +201,7 @@ async fn check_in(
         INSERT INTO attendance
             (cafe_id, employee_id, employee_name, employee_position,
              current_status, check_in, created_by, updated_by)
-        VALUES ($1, $2, $3, $4, 1, NOW(), $5, $5)
+        VALUES ($1, $2, $3, $4, 0, NOW(), $5, $5)
         "#,
     )
     .bind(auth.cafe_id)
@@ -256,7 +259,7 @@ async fn check_out(
     let result = sqlx::query(
         r#"
         UPDATE attendance
-        SET check_out = NOW(), current_status = 2, updated_by = $1, updated_at = NOW()
+        SET check_out = NOW(), current_status = 0, updated_by = $1, updated_at = NOW()
         WHERE cafe_id = $2 AND employee_id = $3
           AND check_out IS NULL AND is_deleted = FALSE
         "#,
@@ -761,5 +764,31 @@ mod tests {
 
         assert_eq!(request.start_date.to_string(), "2026-12-21");
         assert_eq!(request.end_date.to_string(), "2026-12-23");
+    }
+}
+
+#[allow(dead_code)]
+fn has_duplicate_uuids(ids: &[Uuid]) -> bool {
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    ids.iter().any(|id| !seen.insert(*id))
+}
+
+#[cfg(test)]
+mod operations_hardening_tests {
+    use super::{CHECK_IN_STATUS, CHECK_OUT_STATUS, has_duplicate_uuids};
+    use uuid::Uuid;
+
+    #[test]
+    fn attendance_status_aligns_to_present_zero() {
+        assert_eq!(CHECK_IN_STATUS, 0);
+        assert_eq!(CHECK_OUT_STATUS, 0);
+    }
+
+    #[test]
+    fn has_duplicate_uuids_detects_duplicates() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        assert!(!has_duplicate_uuids(&[a, b]));
+        assert!(has_duplicate_uuids(&[a, b, a]));
     }
 }

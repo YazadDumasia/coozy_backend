@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Extension, Path, State},
+    extract::{ConnectInfo, Extension, Path, State},
     http::{Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -17,10 +17,11 @@ use uuid::Uuid;
 use validator::{Validate, ValidationErrors};
 
 use super::rate_limit;
+use super::security_alerts::{RedAlertEvent, emit_red_alert};
 use super::{AppState, success};
 use crate::{
     error::{ApiError, FieldError, RequestMeta},
-    security::{generate_refresh_token, hash_password, hash_refresh_token, verify_password},
+    security::{generate_refresh_token, hash_password, hash_refresh_token},
 };
 
 const REFRESH_TOKEN_TTL_DAYS: i64 = 7;
@@ -181,20 +182,21 @@ pub fn routes(state: AppState) -> Router<AppState> {
 async fn login(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
+    ConnectInfo(peer_addr): ConnectInfo<std::net::SocketAddr>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<LoginRequest>,
 ) -> Result<Response, ApiError> {
     validate_payload(&request, meta)?;
     let redis = state
-        .rate_limit_connection()
+        .redis_connection()
         .await
         .map_err(|error| ApiError::dependency_unavailable(meta, error))?;
-    let login_key = format!(
-        "{}:{}",
-        request
-            .cafe_hash_id
-            .map_or_else(|| "any".to_owned(), |id| id.to_string()),
-        request.username.trim().to_lowercase()
+    let client_ip = super::trusted_client_ip(
+        peer_addr.ip(),
+        headers.get_all("x-forwarded-for"),
+        &state.trusted_proxy_ips,
     );
+    let login_key = login_rate_limit_key(client_ip, request.cafe_hash_id, &request.username);
     let decision = rate_limit::consume(
         &redis,
         "login_user",
@@ -227,14 +229,21 @@ async fn login(
     .map_err(|error| ApiError::internal(meta, error))?;
 
     if rows.len() != 1 {
-        hash_password(&request.password).map_err(|error| ApiError::internal(meta, error))?;
+        let _ = state
+            .password_service()
+            .hash_password_async(request.password.clone())
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
         return Err(ApiError::invalid_credentials(meta));
     }
     let row = &rows[0];
     let password_hash: String = row
         .try_get("password_hash")
         .map_err(|error| ApiError::internal(meta, error))?;
-    let password_valid = verify_password(&request.password, &password_hash)
+    let password_valid = state
+        .password_service()
+        .verify_password_async(request.password.clone(), password_hash)
+        .await
         .map_err(|error| ApiError::internal(meta, error))?;
     let is_active: bool = row
         .try_get("is_active")
@@ -403,11 +412,29 @@ async fn refresh(
         .map_err(|error| ApiError::internal(meta, error))?;
 
     if revoked_at.is_some() {
+        let cafe_id_for_alert: Option<i64> = row.try_get("cafe_id").ok();
         revoke_token_family(&mut transaction, user_id, token_family, meta).await?;
         transaction
             .commit()
             .await
             .map_err(|error| ApiError::internal(meta, error))?;
+        emit_red_alert(
+            &state,
+            RedAlertEvent {
+                alert_kind: "refresh_token_reuse",
+                dedup_key: format!("user:{user_id}:family:{token_family}"),
+                title: "Red Alert: Refresh token reuse detected".to_string(),
+                body: format!(
+                    "Revoked refresh token replay detected for user_id={user_id}; entire token family {token_family} was revoked."
+                ),
+                cafe_id: cafe_id_for_alert,
+                actor_user_id: Some(user_id),
+                transaction_id: meta.transaction_id,
+                metadata: serde_json::json!({
+                    "token_family": token_family,
+                }),
+            },
+        );
         return Err(ApiError::invalid_credentials(meta));
     }
     if expires_at <= Utc::now() || !is_active || !cafe_is_active {
@@ -668,12 +695,18 @@ async fn change_password(
     .await
     .map_err(|error| ApiError::internal(meta, error))?
     .ok_or_else(|| ApiError::unauthenticated(meta))?;
-    if !verify_password(&request.current_password, &password_hash)
+    if !state
+        .password_service()
+        .verify_password_async(request.current_password.clone(), password_hash.clone())
+        .await
         .map_err(|error| ApiError::internal(meta, error))?
     {
         return Err(ApiError::invalid_current_password(meta));
     }
-    if verify_password(&request.new_password, &password_hash)
+    if state
+        .password_service()
+        .verify_password_async(request.new_password.clone(), password_hash)
+        .await
         .map_err(|error| ApiError::internal(meta, error))?
     {
         return Err(ApiError::validation(
@@ -682,8 +715,11 @@ async fn change_password(
             "new_password",
         ));
     }
-    let new_hash =
-        hash_password(&request.new_password).map_err(|error| ApiError::internal(meta, error))?;
+    let new_hash = state
+        .password_service()
+        .hash_password_async(request.new_password.clone())
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
     sqlx::query(
         "UPDATE user_logins SET password_hash = $1, updated_at = NOW() WHERE id = $2 AND cafe_id = $3",
     )
@@ -714,6 +750,7 @@ async fn change_password(
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    blacklist_user_before(&state, auth.user_hash_id, Utc::now().timestamp()).await;
 
     Ok(success(
         meta,
@@ -755,6 +792,7 @@ async fn logout(
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    blacklist_session(&state, auth.session_hash_id).await;
 
     Ok(success(
         meta,
@@ -844,6 +882,7 @@ async fn revoke_session(
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    blacklist_session(&state, session_id).await;
     Ok(success(
         meta,
         StatusCode::OK,
@@ -879,25 +918,10 @@ pub(super) async fn authenticate(
         Err(_) => return ApiError::unauthenticated(meta).into_response(),
     };
 
-    let mut redis_connection = match state.redis.get_multiplexed_async_connection().await {
-        Ok(connection) => connection,
-        Err(error) => return ApiError::dependency_unavailable(meta, error).into_response(),
-    };
-    for key in [
-        format!("blacklist:user:{}", claims.sub),
-        format!("blacklist:session:{}", claims.session_id),
-    ] {
-        let exists = match redis::cmd("EXISTS")
-            .arg(key)
-            .query_async::<i64>(&mut redis_connection)
-            .await
-        {
-            Ok(exists) => exists != 0,
-            Err(error) => return ApiError::dependency_unavailable(meta, error).into_response(),
-        };
-        if exists {
-            return ApiError::unauthenticated(meta).into_response();
-        }
+    if let Err(error) =
+        ensure_token_not_revoked(&state, &claims, meta.transaction_id, request.uri().path()).await
+    {
+        return error.into_response();
     }
 
     let identity = match sqlx::query(
@@ -962,11 +986,18 @@ pub(super) async fn authenticate(
             return ApiError::service_unavailable(meta).into_response();
         }
     };
+    let path = request.uri().path().to_string();
+    let is_heavy_route = path.starts_with("/api/v1/reports/") || path.starts_with("/api/v1/sync/");
+    let (limit_namespace, effective_limit) = if is_heavy_route {
+        ("user_heavy", state.rate_limit.per_user_per_minute.min(60))
+    } else {
+        ("user", state.rate_limit.per_user_per_minute)
+    };
     let decision = match rate_limit::consume(
         &redis,
-        "user",
+        limit_namespace,
         &format!("{cafe_id}:{user_id}"),
-        state.rate_limit.per_user_per_minute,
+        effective_limit,
     )
     .await
     {
@@ -981,12 +1012,27 @@ pub(super) async fn authenticate(
         }
     };
     if !decision.allowed {
-        let mut response = ApiError::rate_limited(meta).into_response();
-        rate_limit::set_headers(
-            response.headers_mut(),
-            state.rate_limit.per_user_per_minute,
-            decision,
+        emit_red_alert(
+            &state,
+            RedAlertEvent {
+                alert_kind: "user_rate_limit_exceeded",
+                dedup_key: format!("{cafe_id}:{user_id}:{limit_namespace}"),
+                title: "Red Alert: Authenticated user rate limit exceeded".to_string(),
+                body: format!(
+                    "User {user_id} exceeded {limit_namespace} limit ({effective_limit}/min) on {path}."
+                ),
+                cafe_id: Some(cafe_id),
+                actor_user_id: Some(user_id),
+                transaction_id: meta.transaction_id,
+                metadata: serde_json::json!({
+                    "namespace": limit_namespace,
+                    "limit": effective_limit,
+                    "path": path,
+                }),
+            },
         );
+        let mut response = ApiError::rate_limited(meta).into_response();
+        rate_limit::set_headers(response.headers_mut(), effective_limit, decision);
         return response;
     }
 
@@ -1187,4 +1233,266 @@ fn title_case_role(role: &str) -> String {
 
 fn default_iso_code() -> String {
     "+91".to_owned()
+}
+
+pub(super) const BLACKLIST_TTL_SECONDS: u64 = 900;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TokenBlacklistStatus {
+    Active,
+    Blacklisted { reason: &'static str },
+    SameSecondVerifyDb,
+}
+
+pub(super) fn evaluate_user_blacklist_value(
+    raw_value: Option<&str>,
+    token_iat: i64,
+) -> TokenBlacklistStatus {
+    let Some(raw) = raw_value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return TokenBlacklistStatus::Active;
+    };
+    if raw == "1" {
+        return TokenBlacklistStatus::Blacklisted {
+            reason: "legacy_user_blacklist",
+        };
+    }
+    let Ok(revoked_before_ts) = raw.parse::<i64>() else {
+        return TokenBlacklistStatus::Blacklisted {
+            reason: "invalid_user_blacklist_value",
+        };
+    };
+    if token_iat < revoked_before_ts {
+        TokenBlacklistStatus::Blacklisted {
+            reason: "revoked_before_timestamp",
+        }
+    } else if token_iat == revoked_before_ts {
+        TokenBlacklistStatus::SameSecondVerifyDb
+    } else {
+        TokenBlacklistStatus::Active
+    }
+}
+
+pub(super) fn login_rate_limit_key(
+    client_ip: std::net::IpAddr,
+    cafe_hash_id: Option<Uuid>,
+    username: &str,
+) -> String {
+    format!(
+        "{client_ip}:{}:{}",
+        cafe_hash_id.map_or_else(|| "any".to_owned(), |id| id.to_string()),
+        username.trim().to_lowercase()
+    )
+}
+
+pub(super) async fn blacklist_session(state: &AppState, session_hash_id: Uuid) {
+    let key = format!("blacklist:session:{session_hash_id}");
+    match state.redis_connection().await {
+        Ok(mut conn) => {
+            if let Err(error) = redis::cmd("SET")
+                .arg(&key)
+                .arg("1")
+                .arg("EX")
+                .arg(BLACKLIST_TTL_SECONDS)
+                .query_async::<String>(&mut conn)
+                .await
+            {
+                tracing::warn!(%error, %session_hash_id, "failed to write session blacklist entry");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, %session_hash_id, "redis unavailable when blacklisting session");
+        }
+    }
+}
+
+pub(super) async fn blacklist_user_before(
+    state: &AppState,
+    user_hash_id: Uuid,
+    revoked_at_ts: i64,
+) {
+    let key = format!("blacklist:user:{user_hash_id}");
+    match state.redis_connection().await {
+        Ok(mut conn) => {
+            if let Err(error) = redis::cmd("SET")
+                .arg(&key)
+                .arg(revoked_at_ts)
+                .arg("EX")
+                .arg(BLACKLIST_TTL_SECONDS)
+                .query_async::<String>(&mut conn)
+                .await
+            {
+                tracing::warn!(%error, %user_hash_id, "failed to write user blacklist timestamp");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, %user_hash_id, "redis unavailable when blacklisting user");
+        }
+    }
+}
+
+pub(super) async fn ensure_token_not_revoked(
+    state: &AppState,
+    claims: &crate::security::AccessClaims,
+    transaction_id: Uuid,
+    endpoint: &str,
+) -> Result<(), ApiError> {
+    let meta = RequestMeta { transaction_id };
+    let mut needs_db_tiebreak = false;
+
+    match state.redis_connection().await {
+        Ok(mut conn) => {
+            let session_key = format!("blacklist:session:{}", claims.session_id);
+            match redis::cmd("EXISTS")
+                .arg(&session_key)
+                .query_async::<i64>(&mut conn)
+                .await
+            {
+                Ok(exists) if exists != 0 => {
+                    emit_blacklisted_access_alert(state, claims, transaction_id, endpoint);
+                    return Err(ApiError::unauthenticated(meta));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "redis session blacklist check failed; falling back to database");
+                    needs_db_tiebreak = true;
+                }
+            }
+
+            if !needs_db_tiebreak {
+                let user_key = format!("blacklist:user:{}", claims.sub);
+                match redis::cmd("GET")
+                    .arg(&user_key)
+                    .query_async::<Option<String>>(&mut conn)
+                    .await
+                {
+                    Ok(raw_val) => {
+                        match evaluate_user_blacklist_value(raw_val.as_deref(), claims.iat as i64) {
+                            TokenBlacklistStatus::Active => {}
+                            TokenBlacklistStatus::SameSecondVerifyDb => {
+                                needs_db_tiebreak = true;
+                            }
+                            TokenBlacklistStatus::Blacklisted { .. } => {
+                                emit_blacklisted_access_alert(
+                                    state,
+                                    claims,
+                                    transaction_id,
+                                    endpoint,
+                                );
+                                return Err(ApiError::unauthenticated(meta));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "redis user blacklist check failed; falling back to database");
+                        needs_db_tiebreak = true;
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "redis unavailable for blacklist check; falling back to database");
+            needs_db_tiebreak = true;
+        }
+    }
+
+    if needs_db_tiebreak {
+        let active = sqlx::query_scalar::<_, bool>(
+            r#"
+            SELECT EXISTS(
+                SELECT 1
+                FROM auth_sessions s
+                JOIN user_logins u ON u.id = s.user_id
+                WHERE s.hash_id = $1
+                  AND u.hash_id = $2
+                  AND s.revoked_at IS NULL
+                  AND s.expires_at > NOW()
+                  AND u.is_active = TRUE
+            )
+            "#,
+        )
+        .bind(claims.session_id)
+        .bind(claims.sub)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+        if !active {
+            emit_blacklisted_access_alert(state, claims, transaction_id, endpoint);
+            return Err(ApiError::unauthenticated(meta));
+        }
+    }
+
+    Ok(())
+}
+
+fn emit_blacklisted_access_alert(
+    state: &AppState,
+    claims: &crate::security::AccessClaims,
+    transaction_id: Uuid,
+    endpoint: &str,
+) {
+    emit_red_alert(
+        state,
+        RedAlertEvent {
+            alert_kind: "blacklisted_session_access",
+            dedup_key: format!("session:{}", claims.session_id),
+            title: "Red Alert: Blacklisted session attempted API access".to_string(),
+            body: format!(
+                "A blacklisted user ({}) or session ({}) attempted to call {endpoint}.",
+                claims.sub, claims.session_id
+            ),
+            cafe_id: None,
+            actor_user_id: None,
+            transaction_id,
+            metadata: serde_json::json!({
+                "user_hash_id": claims.sub,
+                "session_id": claims.session_id,
+                "path": endpoint,
+            }),
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+    use uuid::Uuid;
+
+    use super::{TokenBlacklistStatus, evaluate_user_blacklist_value, login_rate_limit_key};
+
+    #[test]
+    fn evaluate_user_blacklist_rejects_prior_iat_and_allows_newer_iat() {
+        assert_eq!(
+            evaluate_user_blacklist_value(Some("1700000000"), 1_699_999_999),
+            TokenBlacklistStatus::Blacklisted {
+                reason: "revoked_before_timestamp"
+            }
+        );
+        assert_eq!(
+            evaluate_user_blacklist_value(Some("1700000000"), 1_700_000_000),
+            TokenBlacklistStatus::SameSecondVerifyDb
+        );
+        assert_eq!(
+            evaluate_user_blacklist_value(Some("1700000000"), 1_700_000_001),
+            TokenBlacklistStatus::Active
+        );
+        assert_eq!(
+            evaluate_user_blacklist_value(Some("1"), 1_700_000_001),
+            TokenBlacklistStatus::Blacklisted {
+                reason: "legacy_user_blacklist"
+            }
+        );
+        assert_eq!(
+            evaluate_user_blacklist_value(None, 1_700_000_000),
+            TokenBlacklistStatus::Active
+        );
+    }
+
+    #[test]
+    fn login_rate_limit_key_isolates_by_trusted_client_ip() {
+        let cafe = Some(Uuid::new_v4());
+        let k1 = login_rate_limit_key(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), cafe, "Admin");
+        let k2 = login_rate_limit_key(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), cafe, "admin");
+        assert_ne!(k1, k2);
+        assert!(k1.ends_with(":admin"));
+    }
 }

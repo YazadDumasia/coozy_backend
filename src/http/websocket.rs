@@ -152,8 +152,7 @@ async fn issue_kitchen_ticket(
     .map_err(|error| ApiError::internal(meta, error))?;
 
     let mut redis = state
-        .redis
-        .get_multiplexed_async_connection()
+        .redis_connection()
         .await
         .map_err(|error| ApiError::dependency_unavailable(meta, error))?;
     redis::cmd("SET")
@@ -176,51 +175,80 @@ async fn issue_kitchen_ticket(
     ))
 }
 
+fn extract_ws_credential(
+    query: &WebSocketQuery,
+    allow_legacy_query_token: bool,
+) -> Option<WsCredential<'_>> {
+    if let Some(ticket) = query.ticket.as_deref().filter(|t| !t.is_empty()) {
+        Some(WsCredential::Ticket(ticket))
+    } else if allow_legacy_query_token {
+        query
+            .token
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .map(WsCredential::LegacyToken)
+    } else {
+        None
+    }
+}
+
+enum WsCredential<'a> {
+    Ticket(&'a str),
+    LegacyToken(&'a str),
+}
+
 async fn kitchen_socket(
     State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
     Query(query): Query<WebSocketQuery>,
     upgrade: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
-    let meta = RequestMeta {
-        transaction_id: Uuid::new_v4(),
-    };
     let mut redis = state
-        .redis
-        .get_multiplexed_async_connection()
+        .redis_connection()
         .await
         .map_err(|error| ApiError::dependency_unavailable(meta, error))?;
 
-    let (user_hash_id, cafe_hash_id, session_hash_id) = if let Some(ticket) =
-        query.ticket.as_deref().filter(|t| !t.is_empty())
-    {
-        let ticket_key = format!("ws_ticket:kitchen:{}", ticket_hash(ticket));
-        let raw: Option<String> = redis::cmd("GETDEL")
-            .arg(&ticket_key)
-            .query_async(&mut redis)
-            .await
-            .map_err(|error| ApiError::dependency_unavailable(meta, error))?;
-        let Some(raw) = raw else {
-            return Err(ApiError::unauthenticated(meta));
-        };
-        let record: WsTicketRecord =
-            serde_json::from_str(&raw).map_err(|_| ApiError::unauthenticated(meta))?;
-        (
-            record.user_hash_id,
-            record.cafe_hash_id,
-            record.session_hash_id,
-        )
-    } else if let Some(token) = query.token.as_deref().filter(|t| !t.is_empty()) {
-        tracing::warn!(
-            transaction_id = %meta.transaction_id,
-            "Deprecated query-string JWT used on KDS WebSocket; migrate to POST /api/v1/ws/kitchen/ticket"
-        );
-        let claims = state
-            .token_service()
-            .verify_access_token(token)
-            .map_err(|_| ApiError::unauthenticated(meta))?;
-        (claims.sub, claims.cafe_id, claims.session_id)
-    } else {
-        return Err(ApiError::unauthenticated(meta));
+    let (user_hash_id, cafe_hash_id, session_hash_id) = match extract_ws_credential(
+        &query,
+        state.allow_legacy_ws_query_token,
+    ) {
+        Some(WsCredential::Ticket(ticket)) => {
+            let ticket_key = format!("ws_ticket:kitchen:{}", ticket_hash(ticket));
+            let raw: Option<String> = redis::cmd("GETDEL")
+                .arg(&ticket_key)
+                .query_async(&mut redis)
+                .await
+                .map_err(|error| ApiError::dependency_unavailable(meta, error))?;
+            let Some(raw) = raw else {
+                return Err(ApiError::unauthenticated(meta));
+            };
+            let record: WsTicketRecord =
+                serde_json::from_str(&raw).map_err(|_| ApiError::unauthenticated(meta))?;
+            (
+                record.user_hash_id,
+                record.cafe_hash_id,
+                record.session_hash_id,
+            )
+        }
+        Some(WsCredential::LegacyToken(token)) => {
+            tracing::warn!(
+                transaction_id = %meta.transaction_id,
+                "Deprecated query-string JWT used on KDS WebSocket; migrate to POST /api/v1/ws/kitchen/ticket"
+            );
+            let claims = state
+                .token_service()
+                .verify_access_token(token)
+                .map_err(|_| ApiError::unauthenticated(meta))?;
+            super::auth::ensure_token_not_revoked(
+                &state,
+                &claims,
+                meta.transaction_id,
+                "/api/v1/ws/kitchen",
+            )
+            .await?;
+            (claims.sub, claims.cafe_id, claims.session_id)
+        }
+        None => return Err(ApiError::unauthenticated(meta)),
     };
 
     for key in [

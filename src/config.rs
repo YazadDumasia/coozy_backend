@@ -19,6 +19,14 @@ pub struct ServerConfig {
     pub port: u16,
     pub max_request_body_bytes: usize,
     pub trusted_proxy_ips: Vec<IpAddr>,
+    pub worker_threads: usize,
+    pub max_in_flight_requests: usize,
+    pub request_timeout_seconds: u64,
+    pub enable_docs: bool,
+    pub cors_allowed_origins: Vec<String>,
+    pub sync_snapshot_row_limit: i64,
+    pub max_report_days: i64,
+    pub failure_log_retention_days: u32,
 }
 
 #[derive(Clone, Deserialize)]
@@ -44,6 +52,10 @@ pub struct AuthConfig {
     pub jwt_issuer: String,
     pub jwt_audience: String,
     pub access_token_ttl_seconds: u64,
+    pub argon2_memory_kib: u32,
+    pub argon2_iterations: u32,
+    pub max_concurrent_password_hashes: usize,
+    pub allow_legacy_ws_query_token: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -81,16 +93,36 @@ impl AppConfig {
             Err(error) => return Err(ConfigError::Dotenv(error)),
         }
 
-        let config = Config::builder()
-            .add_source(File::with_name("config/default").required(false))
-            .add_source(Environment::with_prefix("COOZY").separator("__"))
-            .build()?;
-        let settings: Self = config.try_deserialize()?;
+        let profile = std::env::var("COOZY_PROFILE").ok();
+        let settings = Self::load_with_profile(profile.as_deref())?;
         settings.validate()?;
         Ok(settings)
     }
 
-    fn validate(&self) -> Result<(), ConfigError> {
+    pub fn load_with_profile(profile: Option<&str>) -> Result<Self, ConfigError> {
+        let mut builder =
+            Config::builder().add_source(File::with_name("config/default").required(false));
+
+        if let Some(raw_profile) = profile.map(str::trim).filter(|p| !p.is_empty()) {
+            if raw_profile.contains('/') || raw_profile.contains('\\') || raw_profile.contains("..")
+            {
+                return Err(ConfigError::Invalid(
+                    "COOZY_PROFILE must be a simple profile name without path separators"
+                        .to_owned(),
+                ));
+            }
+            let profile_path = format!("config/{raw_profile}");
+            builder = builder.add_source(File::with_name(&profile_path).required(true));
+        }
+
+        let config = builder
+            .add_source(Environment::with_prefix("COOZY").separator("__"))
+            .build()?;
+        let settings: Self = config.try_deserialize()?;
+        Ok(settings)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
         if self.server.host.trim().is_empty() {
             return Err(ConfigError::Invalid(
                 "COOZY__SERVER__HOST must not be empty".to_owned(),
@@ -100,6 +132,41 @@ impl AppConfig {
             return Err(ConfigError::Invalid(
                 "COOZY__SERVER__MAX_REQUEST_BODY_BYTES must be greater than zero".to_owned(),
             ));
+        }
+        if !(1..=64).contains(&self.server.worker_threads) {
+            return Err(ConfigError::Invalid(
+                "server.worker_threads must be between 1 and 64".to_owned(),
+            ));
+        }
+        if self.server.max_in_flight_requests == 0 {
+            return Err(ConfigError::Invalid(
+                "server.max_in_flight_requests must be at least 1".to_owned(),
+            ));
+        }
+        if self.server.request_timeout_seconds == 0 {
+            return Err(ConfigError::Invalid(
+                "server.request_timeout_seconds must be at least 1".to_owned(),
+            ));
+        }
+        if self.server.sync_snapshot_row_limit < 100 {
+            return Err(ConfigError::Invalid(
+                "server.sync_snapshot_row_limit must be at least 100".to_owned(),
+            ));
+        }
+        if self.server.max_report_days < 1 {
+            return Err(ConfigError::Invalid(
+                "server.max_report_days must be at least 1".to_owned(),
+            ));
+        }
+        for origin in &self.server.cors_allowed_origins {
+            let trimmed = origin.trim();
+            if trimmed == "*"
+                || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "invalid CORS origin '{origin}': wildcards are disallowed and origins must start with http:// or https://"
+                )));
+            }
         }
         if self.database.url.trim().is_empty() {
             return Err(ConfigError::Invalid(
@@ -144,6 +211,21 @@ impl AppConfig {
                     .to_owned(),
             ));
         }
+        if !(19_456..=262_144).contains(&self.auth.argon2_memory_kib) {
+            return Err(ConfigError::Invalid(
+                "auth.argon2_memory_kib must be between 19456 and 262144 KiB".to_owned(),
+            ));
+        }
+        if !(1..=10).contains(&self.auth.argon2_iterations) {
+            return Err(ConfigError::Invalid(
+                "auth.argon2_iterations must be between 1 and 10".to_owned(),
+            ));
+        }
+        if !(1..=16).contains(&self.auth.max_concurrent_password_hashes) {
+            return Err(ConfigError::Invalid(
+                "auth.max_concurrent_password_hashes must be between 1 and 16".to_owned(),
+            ));
+        }
         if self.rate_limit.per_ip_per_minute == 0
             || self.rate_limit.per_ip_per_minute > 100_000
             || self.rate_limit.per_user_per_minute == 0
@@ -185,6 +267,46 @@ mod tests {
         assert!(settings.validate().is_ok());
 
         settings.rate_limit.login_per_minute = settings.rate_limit.per_ip_per_minute + 1;
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn low_resource_profile_applies_expected_limits() {
+        let settings = AppConfig::load_with_profile(Some("low-resource"))
+            .expect("low-resource profile should load");
+        assert_eq!(settings.server.port, 8081);
+        assert_eq!(settings.server.worker_threads, 1);
+        assert_eq!(settings.server.max_in_flight_requests, 64);
+        assert_eq!(settings.server.sync_snapshot_row_limit, 2000);
+        assert_eq!(settings.server.max_report_days, 366);
+        assert_eq!(settings.database.max_connections, 5);
+        assert_eq!(settings.database.min_connections, 1);
+        assert_eq!(settings.auth.argon2_memory_kib, 19_456);
+        assert_eq!(settings.auth.argon2_iterations, 2);
+        assert_eq!(settings.auth.max_concurrent_password_hashes, 1);
+        assert!(!settings.auth.allow_legacy_ws_query_token);
+    }
+
+    #[test]
+    fn validate_rejects_unsafe_argon2_cors_and_worker_threads() {
+        let mut settings = AppConfig::load_with_profile(Some("low-resource"))
+            .expect("low-resource profile should load");
+        settings.database.url = "postgres://localhost/coozy".to_owned();
+        settings.auth.jwt_secret = "a-secure-test-secret-with-at-least-32-bytes".to_owned();
+        assert!(settings.validate().is_ok());
+
+        settings.auth.argon2_memory_kib = 16_384;
+        assert!(settings.validate().is_err());
+        settings.auth.argon2_memory_kib = 19_456;
+
+        settings.server.cors_allowed_origins = vec!["*".to_owned()];
+        assert!(settings.validate().is_err());
+
+        settings.server.cors_allowed_origins = vec!["ftp://bad.test".to_owned()];
+        assert!(settings.validate().is_err());
+        settings.server.cors_allowed_origins = vec!["http://localhost:8081".to_owned()];
+
+        settings.server.worker_threads = 0;
         assert!(settings.validate().is_err());
     }
 }

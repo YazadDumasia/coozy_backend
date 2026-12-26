@@ -1,4 +1,7 @@
-use std::time::{SystemTime, SystemTimeError, UNIX_EPOCH};
+use std::{
+    sync::Arc,
+    time::{SystemTime, SystemTimeError, UNIX_EPOCH},
+};
 
 use argon2::{
     Algorithm, Argon2, Params, Version,
@@ -10,11 +13,16 @@ use jsonwebtoken::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 const ARGON_MEMORY_KIB: u32 = 64 * 1024;
 const ARGON_ITERATIONS: u32 = 3;
 const ARGON_LANES: u32 = 1;
+const MIN_ARGON_MEMORY_KIB: u32 = 19_456;
+const MAX_ARGON_MEMORY_KIB: u32 = 262_144;
+const MAX_ARGON_ITERATIONS: u32 = 10;
+const MAX_CONCURRENT_HASHES: usize = 16;
 
 #[derive(Debug, Error)]
 pub enum CredentialError {
@@ -111,10 +119,88 @@ impl TokenService {
     }
 }
 
-pub fn hash_password(password: &str) -> Result<String, CredentialError> {
-    let params = Params::new(ARGON_MEMORY_KIB, ARGON_ITERATIONS, ARGON_LANES, None)
+fn build_argon2(memory_kib: u32, iterations: u32) -> Result<Argon2<'static>, CredentialError> {
+    if !(MIN_ARGON_MEMORY_KIB..=MAX_ARGON_MEMORY_KIB).contains(&memory_kib)
+        || !(1..=MAX_ARGON_ITERATIONS).contains(&iterations)
+    {
+        return Err(CredentialError::ArgonParameters);
+    }
+    let params = Params::new(memory_kib, iterations, ARGON_LANES, None)
         .map_err(|_| CredentialError::ArgonParameters)?;
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
+}
+
+#[derive(Clone)]
+pub struct PasswordService {
+    memory_kib: u32,
+    iterations: u32,
+    semaphore: Arc<Semaphore>,
+}
+
+impl PasswordService {
+    pub fn new(
+        memory_kib: u32,
+        iterations: u32,
+        max_concurrent: usize,
+    ) -> Result<Self, CredentialError> {
+        build_argon2(memory_kib, iterations)?;
+        if !(1..=MAX_CONCURRENT_HASHES).contains(&max_concurrent) {
+            return Err(CredentialError::ArgonParameters);
+        }
+        Ok(Self {
+            memory_kib,
+            iterations,
+            semaphore: Arc::new(Semaphore::new(max_concurrent)),
+        })
+    }
+
+    pub async fn hash_password_async(&self, password: String) -> Result<String, CredentialError> {
+        let _permit =
+            self.semaphore.clone().acquire_owned().await.map_err(|_| {
+                CredentialError::PasswordHash("password semaphore closed".to_owned())
+            })?;
+        let memory_kib = self.memory_kib;
+        let iterations = self.iterations;
+        tokio::task::spawn_blocking(move || {
+            let argon2 = build_argon2(memory_kib, iterations)?;
+            let salt = SaltString::generate(&mut OsRng);
+            argon2
+                .hash_password(password.as_bytes(), &salt)
+                .map(|hash| hash.to_string())
+                .map_err(|error| CredentialError::PasswordHash(error.to_string()))
+        })
+        .await
+        .map_err(|error| CredentialError::PasswordHash(error.to_string()))?
+    }
+
+    pub async fn verify_password_async(
+        &self,
+        password: String,
+        password_hash: String,
+    ) -> Result<bool, CredentialError> {
+        let _permit =
+            self.semaphore.clone().acquire_owned().await.map_err(|_| {
+                CredentialError::PasswordHash("password semaphore closed".to_owned())
+            })?;
+        let memory_kib = self.memory_kib;
+        let iterations = self.iterations;
+        tokio::task::spawn_blocking(move || {
+            let parsed_hash = PasswordHash::new(&password_hash)
+                .map_err(|error| CredentialError::PasswordHash(error.to_string()))?;
+            let argon2 = build_argon2(memory_kib, iterations)?;
+            match argon2.verify_password(password.as_bytes(), &parsed_hash) {
+                Ok(()) => Ok(true),
+                Err(argon2::password_hash::Error::Password) => Ok(false),
+                Err(error) => Err(CredentialError::PasswordHash(error.to_string())),
+            }
+        })
+        .await
+        .map_err(|error| CredentialError::PasswordHash(error.to_string()))?
+    }
+}
+
+pub fn hash_password(password: &str) -> Result<String, CredentialError> {
+    let argon2 = build_argon2(ARGON_MEMORY_KIB, ARGON_ITERATIONS)?;
     let salt = SaltString::generate(&mut OsRng);
     argon2
         .hash_password(password.as_bytes(), &salt)
@@ -125,9 +211,7 @@ pub fn hash_password(password: &str) -> Result<String, CredentialError> {
 pub fn verify_password(password: &str, password_hash: &str) -> Result<bool, CredentialError> {
     let parsed_hash = PasswordHash::new(password_hash)
         .map_err(|error| CredentialError::PasswordHash(error.to_string()))?;
-    let params = Params::new(ARGON_MEMORY_KIB, ARGON_ITERATIONS, ARGON_LANES, None)
-        .map_err(|_| CredentialError::ArgonParameters)?;
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let argon2 = build_argon2(ARGON_MEMORY_KIB, ARGON_ITERATIONS)?;
     match argon2.verify_password(password.as_bytes(), &parsed_hash) {
         Ok(()) => Ok(true),
         Err(argon2::password_hash::Error::Password) => Ok(false),
@@ -152,8 +236,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        CredentialError, TokenService, generate_refresh_token, hash_password, hash_refresh_token,
-        verify_password,
+        CredentialError, PasswordService, TokenService, generate_refresh_token, hash_password,
+        hash_refresh_token, verify_password,
     };
 
     #[test]
@@ -212,5 +296,71 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(hash_refresh_token(&first).len(), 32);
         assert_ne!(hash_refresh_token(&first), hash_refresh_token(&second));
+    }
+
+    #[tokio::test]
+    async fn low_resource_params_hash_and_verify_legacy_64mib_hash() {
+        let legacy_hash =
+            hash_password("Correct Horse Battery Staple!").expect("legacy hash should succeed");
+        let service =
+            PasswordService::new(19_456, 2, 1).expect("low-resource params should be valid");
+        let low_hash = service
+            .hash_password_async("Low Ram Password!".to_owned())
+            .await
+            .expect("low-resource hash should succeed");
+        assert!(low_hash.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+        assert!(
+            service
+                .verify_password_async("Low Ram Password!".to_owned(), low_hash)
+                .await
+                .expect("low-resource hash should verify")
+        );
+        assert!(
+            service
+                .verify_password_async("Correct Horse Battery Staple!".to_owned(), legacy_hash)
+                .await
+                .expect("legacy 64MiB hash should verify")
+        );
+    }
+
+    #[test]
+    fn password_service_rejects_out_of_bounds_params() {
+        assert!(matches!(
+            PasswordService::new(16_384, 2, 1),
+            Err(CredentialError::ArgonParameters)
+        ));
+        assert!(matches!(
+            PasswordService::new(19_456, 0, 1),
+            Err(CredentialError::ArgonParameters)
+        ));
+        assert!(matches!(
+            PasswordService::new(19_456, 2, 0),
+            Err(CredentialError::ArgonParameters)
+        ));
+    }
+
+    #[tokio::test]
+    async fn password_service_bounds_concurrency() {
+        let service =
+            PasswordService::new(19_456, 2, 1).expect("low-resource params should be valid");
+        let hash = service
+            .hash_password_async("Concurrent Check!".to_owned())
+            .await
+            .expect("hash should succeed");
+        let s1 = service.clone();
+        let h1 = hash.clone();
+        let t1 = tokio::spawn(async move {
+            s1.verify_password_async("Concurrent Check!".to_owned(), h1)
+                .await
+                .expect("verify 1 should succeed")
+        });
+        let s2 = service.clone();
+        let t2 = tokio::spawn(async move {
+            s2.verify_password_async("Wrong!".to_owned(), hash)
+                .await
+                .expect("verify 2 should succeed")
+        });
+        assert!(t1.await.expect("task 1 joined"));
+        assert!(!t2.await.expect("task 2 joined"));
     }
 }

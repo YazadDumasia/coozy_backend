@@ -1,0 +1,617 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Coozy The Cafe API",
+    "version": "2.6.0-PROD",
+    "description": "POS, Kitchen Display (KDS), Waitlist, Inventory, Staff Operations, BI Reports, Drill-Downs, Demand Insights, and Offline Sync API."
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "Current server"
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      },
+      "apiKeyAuth": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-api-key"
+      }
+    }
+  },
+  "security": [
+    {
+      "bearerAuth": []
+    }
+  ],
+  "paths": {
+    "/healthz": {
+      "get": {
+        "tags": ["observability"],
+        "summary": "Liveness probe",
+        "security": []
+      }
+    },
+    "/readyz": {
+      "get": {
+        "tags": ["observability"],
+        "summary": "Readiness probe (DB, Redis, schema version)",
+        "security": []
+      }
+    },
+    "/metrics": {
+      "get": {
+        "tags": ["observability"],
+        "summary": "Prometheus metrics",
+        "security": [{"bearerAuth": []}]
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "tags": ["observability"],
+        "summary": "OpenAPI 3.1.0 specification",
+        "security": [{"bearerAuth": []}]
+      }
+    },
+    "/api/v1/auth/login": {
+      "post": {
+        "tags": ["authentication"],
+        "summary": "Authenticate user and issue JWT + refresh token",
+        "security": []
+      }
+    },
+    "/api/v1/auth/register": {
+      "post": {
+        "tags": ["authentication"],
+        "summary": "Register a new user account",
+        "security": [{"bearerAuth": []}]
+      }
+    },
+    "/api/v1/auth/refresh": {
+      "post": {
+        "tags": ["authentication"],
+        "summary": "Rotate refresh token and issue new access token",
+        "security": []
+      }
+    },
+    "/api/v1/auth/change-password": {
+      "post": {
+        "tags": ["authentication"],
+        "summary": "Change password and revoke active refresh tokens"
+      }
+    },
+    "/api/v1/auth/logout": {
+      "post": {
+        "tags": ["authentication"],
+        "summary": "Logout and revoke all active sessions for current user"
+      }
+    },
+    "/api/v1/auth/sessions": {
+      "get": {
+        "tags": ["authentication"],
+        "summary": "List active sessions for current user"
+      }
+    },
+    "/api/v1/auth/sessions/{session_id}": {
+      "delete": {
+        "tags": ["authentication"],
+        "summary": "Revoke a specific session",
+        "parameters": [
+          {"name": "session_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ]
+      }
+    },
+    "/api/v1/admin/users": {
+      "get": {
+        "tags": ["user management"],
+        "summary": "List cafe users with cursor pagination",
+        "parameters": [
+          {"name": "search", "in": "query", "schema": {"type": "string"}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100}},
+          {"name": "cursor", "in": "query", "schema": {"type": "string", "format": "uuid"}},
+          {"name": "include_inactive", "in": "query", "schema": {"type": "boolean"}}
+        ]
+      },
+      "post": {
+        "tags": ["user management"],
+        "summary": "Create a cafe user account"
+      }
+    },
+    "/api/v1/admin/users/{user_hash_id}": {
+      "patch": {
+        "tags": ["user management"],
+        "summary": "Update user profile fields",
+        "parameters": [
+          {"name": "user_hash_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ]
+      },
+      "delete": {
+        "tags": ["user management"],
+        "summary": "Soft-deactivate user and revoke sessions",
+        "parameters": [
+          {"name": "user_hash_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ]
+      }
+    },
+    "/api/v1/admin/users/{user_hash_id}/status": {
+      "patch": {
+        "tags": ["user management"],
+        "summary": "Activate or deactivate user",
+        "parameters": [
+          {"name": "user_hash_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ]
+      }
+    },
+    "/api/v1/admin/users/{user_hash_id}/roles": {
+      "put": {
+        "tags": ["RBAC"],
+        "summary": "Replace user role assignments",
+        "parameters": [
+          {"name": "user_hash_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ]
+      }
+    },
+    "/api/v1/admin/users/{user_hash_id}/permissions": {
+      "get": {
+        "tags": ["RBAC"],
+        "summary": "Get effective and direct user permissions",
+        "parameters": [
+          {"name": "user_hash_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ]
+      },
+      "put": {
+        "tags": ["RBAC"],
+        "summary": "Replace direct user permissions",
+        "parameters": [
+          {"name": "user_hash_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ]
+      }
+    },
+    "/api/v1/admin/roles": {
+      "get": {"tags": ["RBAC"], "summary": "List assignable roles"},
+      "post": {"tags": ["RBAC"], "summary": "Create custom role (Superuser only)"}
+    },
+    "/api/v1/admin/roles/{role_id}": {
+      "patch": {
+        "tags": ["RBAC"],
+        "summary": "Update custom role",
+        "parameters": [{"name": "role_id", "in": "path", "required": true, "schema": {"type": "integer"}}]
+      },
+      "delete": {
+        "tags": ["RBAC"],
+        "summary": "Delete unassigned custom role",
+        "parameters": [{"name": "role_id", "in": "path", "required": true, "schema": {"type": "integer"}}]
+      }
+    },
+    "/api/v1/admin/roles/{role_id}/permissions": {
+      "get": {
+        "tags": ["RBAC"],
+        "summary": "Get role permissions",
+        "parameters": [{"name": "role_id", "in": "path", "required": true, "schema": {"type": "integer"}}]
+      },
+      "put": {
+        "tags": ["RBAC"],
+        "summary": "Replace role permissions",
+        "parameters": [{"name": "role_id", "in": "path", "required": true, "schema": {"type": "integer"}}]
+      }
+    },
+    "/api/v1/admin/permissions": {
+      "get": {"tags": ["RBAC"], "summary": "List defined permissions"},
+      "post": {"tags": ["RBAC"], "summary": "Create global permission (Superuser only)"}
+    },
+    "/api/v1/admin/api-keys": {
+      "get": {"tags": ["api keys"], "summary": "List cafe API keys"},
+      "post": {"tags": ["api keys"], "summary": "Create cafe API key"}
+    },
+    "/api/v1/admin/api-keys/{key_id}/rotate": {
+      "post": {
+        "tags": ["api keys"],
+        "summary": "Rotate API key secret",
+        "parameters": [{"name": "key_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}]
+      }
+    },
+    "/api/v1/admin/api-keys/{key_id}": {
+      "delete": {
+        "tags": ["api keys"],
+        "summary": "Revoke API key",
+        "parameters": [{"name": "key_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}]
+      }
+    },
+    "/api/v1/integrations/ping": {
+      "get": {
+        "tags": ["api keys"],
+        "summary": "Verify API key authentication",
+        "security": [{"apiKeyAuth": []}]
+      }
+    },
+    "/api/v1/tables": {
+      "get": {
+        "tags": ["tables"],
+        "summary": "List tables with occupancy status",
+        "parameters": [{"name": "active", "in": "query", "schema": {"type": "boolean"}}]
+      },
+      "post": {"tags": ["tables"], "summary": "Create table"}
+    },
+    "/api/v1/tables/{hash_id}": {
+      "put": {
+        "tags": ["tables"],
+        "summary": "Update table",
+        "parameters": [{"name": "hash_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}]
+      },
+      "delete": {
+        "tags": ["tables"],
+        "summary": "Delete or deactivate table",
+        "parameters": [{"name": "hash_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}]
+      }
+    },
+    "/api/v1/tables/reorder": {
+      "put": {"tags": ["tables"], "summary": "Reorder tables"}
+    },
+    "/api/v1/menu/categories": {
+      "get": {
+        "tags": ["menu"],
+        "summary": "List menu categories with subcategories",
+        "parameters": [{"name": "search", "in": "query", "schema": {"type": "string"}}]
+      },
+      "post": {"tags": ["menu"], "summary": "Create menu category"}
+    },
+    "/api/v1/menu/categories/reorder": {
+      "put": {"tags": ["menu"], "summary": "Reorder menu categories"}
+    },
+    "/api/v1/menu/subcategories": {
+      "post": {"tags": ["menu"], "summary": "Create menu subcategory"}
+    },
+    "/api/v1/menu/items": {
+      "get": {
+        "tags": ["menu"],
+        "summary": "List menu items with variations",
+        "parameters": [
+          {"name": "category_id", "in": "query", "schema": {"type": "integer"}},
+          {"name": "is_available", "in": "query", "schema": {"type": "boolean"}},
+          {"name": "search", "in": "query", "schema": {"type": "string"}},
+          {"name": "page", "in": "query", "schema": {"type": "integer"}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer"}}
+        ]
+      },
+      "post": {"tags": ["menu"], "summary": "Create menu item with variations"}
+    },
+    "/api/v1/menu/items/reorder": {
+      "put": {"tags": ["menu"], "summary": "Reorder menu items"}
+    },
+    "/api/v1/menu/items/{hash_id}/availability": {
+      "patch": {
+        "tags": ["sold-out board"],
+        "summary": "Toggle menu item availability",
+        "parameters": [{"name": "hash_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}]
+      }
+    },
+    "/api/v1/menu/items/{hash_id}/variations/{variation_hash_id}/availability": {
+      "patch": {
+        "tags": ["sold-out board"],
+        "summary": "Toggle menu item variation availability",
+        "parameters": [
+          {"name": "hash_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+          {"name": "variation_hash_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ]
+      }
+    },
+    "/api/v1/sold-out-board": {
+      "get": {
+        "tags": ["sold-out board"],
+        "summary": "Get sold-out board catalog bundle",
+        "parameters": [
+          {"name": "category_id", "in": "query", "schema": {"type": "integer"}},
+          {"name": "status", "in": "query", "schema": {"type": "string", "enum": ["all", "soldOut", "available"]}}
+        ]
+      }
+    },
+    "/api/v1/sold-out-board/reset-all": {
+      "post": {"tags": ["sold-out board"], "summary": "Mark all items and variations available"}
+    },
+    "/api/v1/customers": {
+      "get": {
+        "tags": ["customers"],
+        "summary": "Search customers",
+        "parameters": [{"name": "search", "in": "query", "schema": {"type": "string"}}]
+      },
+      "post": {"tags": ["customers"], "summary": "Create customer"}
+    },
+    "/api/v1/reservations": {
+      "get": {
+        "tags": ["reservations"],
+        "summary": "List reservations",
+        "parameters": [
+          {"name": "date", "in": "query", "schema": {"type": "string", "format": "date"}},
+          {"name": "status", "in": "query", "schema": {"type": "integer"}}
+        ]
+      },
+      "post": {"tags": ["reservations"], "summary": "Create reservation"}
+    },
+    "/api/v1/reservations/{id}/status": {
+      "patch": {
+        "tags": ["reservations"],
+        "summary": "Update reservation status",
+        "parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}}]
+      }
+    },
+    "/api/v1/waitlist": {
+      "get": {
+        "tags": ["waitlist"],
+        "summary": "List walk-in waitlist entries",
+        "parameters": [{"name": "status", "in": "query", "schema": {"type": "string", "enum": ["waiting", "seated", "history", "all"]}}]
+      },
+      "post": {"tags": ["waitlist"], "summary": "Add guest to waitlist"}
+    },
+    "/api/v1/waitlist/{hash_id}": {
+      "put": {
+        "tags": ["waitlist"],
+        "summary": "Update waitlist entry",
+        "parameters": [{"name": "hash_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}]
+      }
+    },
+    "/api/v1/waitlist/{hash_id}/seat": {
+      "patch": {
+        "tags": ["waitlist"],
+        "summary": "Seat waitlist guest at table",
+        "parameters": [{"name": "hash_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}]
+      }
+    },
+    "/api/v1/waitlist/{hash_id}/status": {
+      "patch": {
+        "tags": ["waitlist"],
+        "summary": "Update waitlist status",
+        "parameters": [{"name": "hash_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}]
+      }
+    },
+    "/api/v1/waitlist/history": {
+      "delete": {"tags": ["waitlist"], "summary": "Clear completed/cancelled/no-show waitlist history"}
+    },
+    "/api/v1/orders": {
+      "get": {
+        "tags": ["orders"],
+        "summary": "List orders",
+        "parameters": [{"name": "status", "in": "query", "schema": {"type": "string"}}]
+      },
+      "post": {"tags": ["orders"], "summary": "Create order / KOT"}
+    },
+    "/api/v1/orders/{order_hash_id}/items": {
+      "post": {
+        "tags": ["orders"],
+        "summary": "Append items to active order",
+        "parameters": [{"name": "order_hash_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}]
+      }
+    },
+    "/api/v1/orders/reorder": {
+      "post": {"tags": ["orders"], "summary": "Clone previous order to new ticket"}
+    },
+    "/api/v1/kitchen/items/{item_id}/status": {
+      "patch": {
+        "tags": ["kds"],
+        "summary": "Update kitchen item status",
+        "parameters": [{"name": "item_id", "in": "path", "required": true, "schema": {"type": "integer"}}]
+      }
+    },
+    "/api/v1/ws/kitchen/ticket": {
+      "post": {"tags": ["kds"], "summary": "Issue single-use 60s WebSocket ticket"}
+    },
+    "/api/v1/ws/kitchen": {
+      "get": {
+        "tags": ["kds"],
+        "summary": "KDS WebSocket upgrade",
+        "parameters": [
+          {"name": "ticket", "in": "query", "schema": {"type": "string"}},
+          {"name": "token", "in": "query", "deprecated": true, "schema": {"type": "string"}}
+        ]
+      }
+    },
+    "/api/v1/notifications": {
+      "get": {"tags": ["notifications"], "summary": "List user notifications (including security_red_alert)"}
+    },
+    "/api/v1/notifications/{notification_id}/read": {
+      "patch": {
+        "tags": ["notifications"],
+        "summary": "Mark notification as read",
+        "parameters": [{"name": "notification_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}]
+      }
+    },
+    "/api/v1/notifications/read-all": {
+      "patch": {"tags": ["notifications"], "summary": "Mark all notifications as read"}
+    },
+    "/api/v1/checkout/calculate": {
+      "post": {"tags": ["financial"], "summary": "Calculate checkout totals, taxes, discounts, and rounding"}
+    },
+    "/api/v1/checkout/split-bill/preview": {
+      "post": {"tags": ["financial"], "summary": "Preview equal or by-item split bill"}
+    },
+    "/api/v1/invoices": {
+      "post": {"tags": ["financial"], "summary": "Finalize invoice with multi-tender payments"}
+    },
+    "/api/v1/invoices/{invoice_id}": {
+      "get": {
+        "tags": ["financial"],
+        "summary": "Get invoice details",
+        "parameters": [{"name": "invoice_id", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}]
+      }
+    },
+    "/api/v1/void-refund-logs": {
+      "get": {
+        "tags": ["financial"],
+        "summary": "List void/refund audit logs",
+        "parameters": [
+          {"name": "event_type", "in": "query", "schema": {"type": "string"}},
+          {"name": "search", "in": "query", "schema": {"type": "string"}},
+          {"name": "from", "in": "query", "schema": {"type": "string"}},
+          {"name": "to", "in": "query", "schema": {"type": "string"}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer"}},
+          {"name": "offset", "in": "query", "schema": {"type": "integer"}}
+        ]
+      },
+      "post": {"tags": ["financial"], "summary": "Create immutable void/refund log"}
+    },
+    "/api/v1/inventory": {
+      "get": {
+        "tags": ["inventory"],
+        "summary": "List inventory items",
+        "parameters": [{"name": "low_stock_only", "in": "query", "schema": {"type": "boolean"}}]
+      },
+      "post": {"tags": ["inventory"], "summary": "Create inventory item"}
+    },
+    "/api/v1/inventory/adjust": {
+      "post": {"tags": ["inventory"], "summary": "Adjust inventory stock"}
+    },
+    "/api/v1/inventory/waste": {
+      "post": {"tags": ["inventory"], "summary": "Record inventory waste"}
+    },
+    "/api/v1/inventory/shelf-count": {
+      "post": {"tags": ["inventory"], "summary": "Record atomic batch shelf count"}
+    },
+    "/api/v1/inventory/reorder-suggestions": {
+      "get": {"tags": ["inventory"], "summary": "List items below minimum threshold"}
+    },
+    "/api/v1/inventory/reorder": {
+      "post": {"tags": ["inventory"], "summary": "Create reorder purchase from alert"}
+    },
+    "/api/v1/purchases": {
+      "get": {
+        "tags": ["inventory"],
+        "summary": "List purchases",
+        "parameters": [
+          {"name": "page", "in": "query", "schema": {"type": "integer"}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer"}}
+        ]
+      },
+      "post": {"tags": ["inventory"], "summary": "Record vendor purchase"}
+    },
+    "/api/v1/staff/employees": {
+      "get": {"tags": ["operations"], "summary": "List staff employees"},
+      "post": {"tags": ["operations"], "summary": "Create staff employee"}
+    },
+    "/api/v1/attendance/check-in": {
+      "post": {"tags": ["operations"], "summary": "Staff check-in"}
+    },
+    "/api/v1/attendance/check-out": {
+      "post": {"tags": ["operations"], "summary": "Staff check-out"}
+    },
+    "/api/v1/staff/leaves": {
+      "get": {"tags": ["operations"], "summary": "List staff leaves"},
+      "post": {"tags": ["operations"], "summary": "Create staff leave request"}
+    },
+    "/api/v1/staff/leaves/{leave_id}/status": {
+      "patch": {
+        "tags": ["operations"],
+        "summary": "Approve or reject leave request",
+        "parameters": [{"name": "leave_id", "in": "path", "required": true, "schema": {"type": "integer"}}]
+      }
+    },
+    "/api/v1/expenditures/categories": {
+      "get": {"tags": ["operations"], "summary": "List expenditure categories"}
+    },
+    "/api/v1/expenditures": {
+      "get": {"tags": ["operations"], "summary": "List expenditures"},
+      "post": {"tags": ["operations"], "summary": "Create expenditure or income entry"}
+    },
+    "/api/v1/recipes": {
+      "get": {
+        "tags": ["operations"],
+        "summary": "List recipes",
+        "parameters": [{"name": "menu_item_id", "in": "query", "schema": {"type": "integer"}}]
+      },
+      "post": {"tags": ["operations"], "summary": "Save recipe"}
+    },
+    "/api/v1/combos/reorder": {
+      "put": {"tags": ["operations"], "summary": "Reorder combos"}
+    },
+    "/api/v1/reports/{report_name}": {
+      "get": {
+        "tags": ["reports"],
+        "summary": "Execute BI report (21 dimensions + demand-insights)",
+        "parameters": [
+          {
+            "name": "report_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "sales-trends", "daily-sales", "monthly-sales", "top-selling-items",
+                "menu-item-sales", "payment-modes", "sales-dashboard", "business-overview",
+                "profit-loss", "menu-engineering", "peak-hours", "category-sales",
+                "order-types", "customer-insights", "table-performance", "discount-tax",
+                "staff-attendance", "inventory-stock", "purchases", "expenditures",
+                "stock-adjustments", "demand-insights"
+              ]
+            }
+          },
+          {"name": "from", "in": "query", "schema": {"type": "string"}},
+          {"name": "to", "in": "query", "schema": {"type": "string"}},
+          {"name": "format", "in": "query", "schema": {"type": "string", "enum": ["daily", "weekly", "monthly", "yearly"]}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer"}},
+          {"name": "forecast_days", "in": "query", "schema": {"type": "integer"}},
+          {"name": "item_name", "in": "query", "schema": {"type": "string"}},
+          {"name": "status", "in": "query", "schema": {"type": "string", "enum": ["all", "low", "out"]}}
+        ]
+      }
+    },
+    "/api/v1/reports/drill-down/{drill_down_name}": {
+      "get": {
+        "tags": ["reports"],
+        "summary": "Execute bounded ledger drill-down",
+        "parameters": [
+          {
+            "name": "drill_down_name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "period-sales", "category-items", "menu-item", "order-channel",
+                "customer", "table", "staff-shift", "inventory-ledger", "expenditure"
+              ]
+            }
+          },
+          {"name": "from", "in": "query", "schema": {"type": "string"}},
+          {"name": "to", "in": "query", "schema": {"type": "string"}}
+        ]
+      }
+    },
+    "/api/v1/settings/profile": {
+      "get": {"tags": ["settings"], "summary": "Get user profile & preferences"},
+      "put": {"tags": ["settings"], "summary": "Update user profile & preferences"}
+    },
+    "/api/v1/settings/business-profile": {
+      "get": {"tags": ["settings"], "summary": "Get cafe business profile"},
+      "put": {"tags": ["settings"], "summary": "Update cafe business profile"}
+    },
+    "/api/v1/sync/snapshot": {
+      "get": {"tags": ["sync"], "summary": "Full multi-table snapshot hydration"}
+    },
+    "/api/v1/sync/pull": {
+      "get": {
+        "tags": ["sync"],
+        "summary": "Incremental delta pull",
+        "parameters": [
+          {"name": "cursor", "in": "query", "schema": {"type": "string"}},
+          {"name": "entityType", "in": "query", "schema": {"type": "string"}}
+        ]
+      }
+    },
+    "/api/v1/sync/push": {
+      "post": {"tags": ["sync"], "summary": "Push offline mutations"}
+    },
+    "/api/v1/sync/batch-mutations": {
+      "post": {"tags": ["sync"], "summary": "Batch offline mutations with per-mutation receipts"}
+    },
+    "/api/v1/sync/orders/batch": {
+      "post": {"tags": ["sync"], "summary": "Chunked order batch sync"}
+    },
+    "/api/v1/sync/invoices/batch": {
+      "post": {"tags": ["sync"], "summary": "Chunked invoice batch sync"}
+    }
+  }
+}

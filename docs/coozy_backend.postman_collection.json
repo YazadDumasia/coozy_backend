@@ -1,0 +1,250 @@
+{
+  "info": {
+    "_postman_id": "a7b6d240-9b4a-4e21-8c3e-260000000001",
+    "name": "Coozy The Cafe Backend API (v2.6.0-PROD)",
+    "description": "Complete Postman collection for coozy_backend covering Auth, Admin/RBAC, API Keys, Tables, Menu, Sold-Out Board, Customers, Reservations, Waitlist, Orders/KDS, Financial/Invoices, Inventory, Staff Operations, All 21 Reports + Demand Insights, All 9 Drill-Downs, Sync, Settings, and Observability.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      { "key": "token", "value": "{{access_token}}", "type": "string" }
+    ]
+  },
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "if (!pm.request.headers.has('X-Transaction-ID')) {",
+          "  pm.request.headers.add({ key: 'X-Transaction-ID', value: pm.variables.replaceIn('{{$guid}}') });",
+          "}"
+        ]
+      }
+    }
+  ],
+  "item": [
+    {
+      "name": "01. Observability & Docs",
+      "item": [
+        {
+          "name": "Liveness (/healthz)",
+          "request": { "auth": { "type": "noauth" }, "method": "GET", "url": "{{base_url}}/healthz" }
+        },
+        {
+          "name": "Readiness (/readyz)",
+          "request": { "auth": { "type": "noauth" }, "method": "GET", "url": "{{base_url}}/readyz" }
+        },
+        {
+          "name": "Metrics (/metrics)",
+          "request": { "method": "GET", "url": "{{base_url}}/metrics" }
+        },
+        {
+          "name": "OpenAPI Spec (/api/v1/openapi.json)",
+          "request": { "method": "GET", "url": "{{base_url}}/api/v1/openapi.json" }
+        }
+      ]
+    },
+    {
+      "name": "02. Auth & Sessions",
+      "item": [
+        {
+          "name": "Login",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json && json.data && json.data.access_token) {",
+                  "  pm.environment.set('access_token', json.data.access_token);",
+                  "  if (json.data.refresh_token) pm.environment.set('refresh_token', json.data.refresh_token);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"username\": \"owner@coozy.cafe\",\n  \"password\": \"<password>\"\n}" },
+            "url": "{{base_url}}/api/v1/auth/login"
+          }
+        },
+        {
+          "name": "Refresh Token",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json && json.data && json.data.access_token) {",
+                  "  pm.environment.set('access_token', json.data.access_token);",
+                  "  if (json.data.refresh_token) pm.environment.set('refresh_token', json.data.refresh_token);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"refresh_token\": \"{{refresh_token}}\"\n}" },
+            "url": "{{base_url}}/api/v1/auth/refresh"
+          }
+        },
+        {
+          "name": "List Active Sessions",
+          "request": { "method": "GET", "url": "{{base_url}}/api/v1/auth/sessions" }
+        },
+        {
+          "name": "Revoke Session",
+          "request": { "method": "DELETE", "url": "{{base_url}}/api/v1/auth/sessions/{{session_id}}" }
+        },
+        {
+          "name": "Change Password",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"current_password\": \"<old>\",\n  \"new_password\": \"<new>\",\n  \"confirm_password\": \"<new>\"\n}" },
+            "url": "{{base_url}}/api/v1/auth/change-password"
+          }
+        },
+        {
+          "name": "Logout (Revoke All Sessions)",
+          "request": { "method": "POST", "url": "{{base_url}}/api/v1/auth/logout" }
+        }
+      ]
+    },
+    {
+      "name": "03. Admin Users, RBAC & API Keys",
+      "item": [
+        { "name": "List Users", "request": { "method": "GET", "url": "{{base_url}}/api/v1/admin/users?limit=20" } },
+        { "name": "List Roles", "request": { "method": "GET", "url": "{{base_url}}/api/v1/admin/roles" } },
+        { "name": "List Permissions", "request": { "method": "GET", "url": "{{base_url}}/api/v1/admin/permissions" } },
+        { "name": "List API Keys", "request": { "method": "GET", "url": "{{base_url}}/api/v1/admin/api-keys" } },
+        {
+          "name": "Ping via API Key",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [{ "key": "x-api-key", "value": "{{api_key}}" }],
+            "url": "{{base_url}}/api/v1/integrations/ping"
+          }
+        }
+      ]
+    },
+    {
+      "name": "04. Tables, Menu & Sold-Out Board",
+      "item": [
+        { "name": "List Tables", "request": { "method": "GET", "url": "{{base_url}}/api/v1/tables?active=true" } },
+        { "name": "List Menu Categories", "request": { "method": "GET", "url": "{{base_url}}/api/v1/menu/categories" } },
+        { "name": "List Menu Items", "request": { "method": "GET", "url": "{{base_url}}/api/v1/menu/items?page=1&limit=50" } },
+        { "name": "Sold-Out Board", "request": { "method": "GET", "url": "{{base_url}}/api/v1/sold-out-board?status=all" } },
+        { "name": "Reset All Sold-Out Items", "request": { "method": "POST", "url": "{{base_url}}/api/v1/sold-out-board/reset-all" } }
+      ]
+    },
+    {
+      "name": "05. Customers, Reservations & Waitlist",
+      "item": [
+        { "name": "Search Customers", "request": { "method": "GET", "url": "{{base_url}}/api/v1/customers?search=" } },
+        { "name": "List Reservations", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reservations" } },
+        { "name": "List Waitlist", "request": { "method": "GET", "url": "{{base_url}}/api/v1/waitlist?status=waiting" } },
+        { "name": "Clear Waitlist History", "request": { "method": "DELETE", "url": "{{base_url}}/api/v1/waitlist/history" } }
+      ]
+    },
+    {
+      "name": "06. Orders, KDS & Notifications",
+      "item": [
+        { "name": "List Active Orders", "request": { "method": "GET", "url": "{{base_url}}/api/v1/orders?status=placed,inProgress,ready" } },
+        { "name": "Issue KDS WebSocket Ticket", "request": { "method": "POST", "url": "{{base_url}}/api/v1/ws/kitchen/ticket" } },
+        { "name": "List Notifications (incl. Red Alerts)", "request": { "method": "GET", "url": "{{base_url}}/api/v1/notifications" } },
+        { "name": "Mark All Notifications Read", "request": { "method": "PATCH", "url": "{{base_url}}/api/v1/notifications/read-all" } }
+      ]
+    },
+    {
+      "name": "07. Checkout, Invoices & Void/Refund Logs",
+      "item": [
+        {
+          "name": "Calculate Checkout",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"cart_items\": [],\n  \"applied_discounts\": [],\n  \"applied_taxes\": [],\n  \"applied_other_charges\": [],\n  \"tip_amount\": 0,\n  \"is_round_off_enabled\": true\n}" },
+            "url": "{{base_url}}/api/v1/checkout/calculate"
+          }
+        },
+        { "name": "List Void/Refund Logs", "request": { "method": "GET", "url": "{{base_url}}/api/v1/void-refund-logs?limit=50&offset=0" } }
+      ]
+    },
+    {
+      "name": "08. Inventory, Purchases & Operations",
+      "item": [
+        { "name": "List Inventory", "request": { "method": "GET", "url": "{{base_url}}/api/v1/inventory?low_stock_only=false" } },
+        { "name": "Reorder Suggestions", "request": { "method": "GET", "url": "{{base_url}}/api/v1/inventory/reorder-suggestions" } },
+        { "name": "List Purchases", "request": { "method": "GET", "url": "{{base_url}}/api/v1/purchases?page=1&limit=20" } },
+        { "name": "List Staff Employees", "request": { "method": "GET", "url": "{{base_url}}/api/v1/staff/employees" } },
+        { "name": "List Staff Leaves", "request": { "method": "GET", "url": "{{base_url}}/api/v1/staff/leaves" } },
+        { "name": "List Expenditure Categories", "request": { "method": "GET", "url": "{{base_url}}/api/v1/expenditures/categories" } },
+        { "name": "List Expenditures", "request": { "method": "GET", "url": "{{base_url}}/api/v1/expenditures" } },
+        { "name": "List Recipes", "request": { "method": "GET", "url": "{{base_url}}/api/v1/recipes" } }
+      ]
+    },
+    {
+      "name": "09. BI Reports (21 Dimensions + Demand Insights)",
+      "item": [
+        { "name": "Sales Trends", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/sales-trends?from=2026-10-01&to=2026-10-31&format=daily" } },
+        { "name": "Daily Sales", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/daily-sales?from=2026-10-01&to=2026-10-31" } },
+        { "name": "Monthly Sales", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/monthly-sales?from=2026-01-01&to=2026-12-31" } },
+        { "name": "Top Selling Items (Dual Ranking)", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/top-selling-items?from=2026-10-01&to=2026-10-31&limit=15" } },
+        { "name": "Menu Item Sales", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/menu-item-sales?from=2026-10-01&to=2026-10-31&format=daily" } },
+        { "name": "Payment Modes", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/payment-modes?from=2026-10-01&to=2026-10-31" } },
+        { "name": "Sales Dashboard", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/sales-dashboard?from=2026-10-01&to=2026-10-31" } },
+        { "name": "Business Overview", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/business-overview" } },
+        { "name": "Profit & Loss", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/profit-loss?from=2026-10-01&to=2026-10-31" } },
+        { "name": "Menu Engineering (BCG)", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/menu-engineering?from=2026-10-01&to=2026-10-31" } },
+        { "name": "Peak Hours", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/peak-hours?from=2026-10-01&to=2026-10-31" } },
+        { "name": "Category Sales", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/category-sales?from=2026-10-01&to=2026-10-31" } },
+        { "name": "Order Types", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/order-types?from=2026-10-01&to=2026-10-31" } },
+        { "name": "Customer Insights", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/customer-insights?from=2026-10-01&to=2026-10-31" } },
+        { "name": "Table Performance", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/table-performance?from=2026-10-01&to=2026-10-31" } },
+        { "name": "Discount & Tax", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/discount-tax?from=2026-10-01&to=2026-10-31" } },
+        { "name": "Staff Attendance", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/staff-attendance?from=2026-10-01&to=2026-10-31" } },
+        { "name": "Inventory Stock", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/inventory-stock?status=all" } },
+        { "name": "Purchases Report", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/purchases?from=2026-10-01&to=2026-10-31&format=daily" } },
+        { "name": "Expenditures Report", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/expenditures?from=2026-10-01&to=2026-10-31&format=daily" } },
+        { "name": "Stock Adjustments", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/stock-adjustments?from=2026-10-01&to=2026-10-31" } },
+        { "name": "AI Demand Insights", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/demand-insights?from=2026-10-01&to=2026-10-31&forecast_days=7" } }
+      ]
+    },
+    {
+      "name": "10. Report Drill-Downs (9 Bounded Ledgers)",
+      "item": [
+        { "name": "Period Sales Drill-Down", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/drill-down/period-sales?from=2026-10-01&to=2026-10-31&kind=period&period=2026-10-18&format=daily" } },
+        { "name": "Category Items Drill-Down", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/drill-down/category-items?from=2026-10-01&to=2026-10-31&category_name=Coffee" } },
+        { "name": "Menu Item Drill-Down", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/drill-down/menu-item?from=2026-10-01&to=2026-10-31&item_name=Cappuccino" } },
+        { "name": "Order Channel Drill-Down", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/drill-down/order-channel?from=2026-10-01&to=2026-10-31&order_type=dine_in" } },
+        { "name": "Customer Drill-Down", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/drill-down/customer?from=2026-10-01&to=2026-10-31&customer_id=1" } },
+        { "name": "Table Drill-Down", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/drill-down/table?from=2026-10-01&to=2026-10-31&table_name=T1" } },
+        { "name": "Staff Shift Drill-Down", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/drill-down/staff-shift?from=2026-10-01&to=2026-10-31&employee_id=1" } },
+        { "name": "Inventory Ledger Drill-Down", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/drill-down/inventory-ledger?from=2026-10-01&to=2026-10-31&inventory_id=1" } },
+        { "name": "Expenditure Drill-Down", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reports/drill-down/expenditure?from=2026-10-01&to=2026-10-31&type=EXPENSE" } }
+      ]
+    },
+    {
+      "name": "11. Offline Sync & Settings",
+      "item": [
+        { "name": "Sync Snapshot", "request": { "method": "GET", "url": "{{base_url}}/api/v1/sync/snapshot" } },
+        { "name": "Sync Delta Pull", "request": { "method": "GET", "url": "{{base_url}}/api/v1/sync/pull" } },
+        { "name": "Get Profile Settings", "request": { "method": "GET", "url": "{{base_url}}/api/v1/settings/profile" } },
+        { "name": "Get Business Profile", "request": { "method": "GET", "url": "{{base_url}}/api/v1/settings/business-profile" } }
+      ]
+    }
+  ]
+}

@@ -439,122 +439,173 @@ async fn snapshot(
     async fn json_array(
         pool: &sqlx::PgPool,
         cafe_id: i64,
+        row_limit: i64,
         meta: RequestMeta,
         table_query: &str,
-    ) -> Result<Value, ApiError> {
+    ) -> Result<(Value, bool), ApiError> {
         let sql = format!(
-            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::jsonb FROM ({table_query}) t"
+            "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::jsonb FROM ({table_query} LIMIT $2) t"
         );
-        sqlx::query_scalar::<_, Value>(&sql)
+        let raw = sqlx::query_scalar::<_, Value>(&sql)
             .bind(cafe_id)
+            .bind(row_limit.saturating_add(1))
             .fetch_one(pool)
             .await
-            .map_err(|error| ApiError::internal(meta, error))
+            .map_err(|error| ApiError::internal(meta, error))?;
+        let mut items = match raw {
+            Value::Array(items) => items,
+            _ => Vec::new(),
+        };
+        let truncated = (items.len() as i64) > row_limit;
+        if truncated {
+            items.truncate(row_limit as usize);
+        }
+        let transformed = items
+            .into_iter()
+            .map(transform_snapshot_row)
+            .collect::<Vec<_>>();
+        Ok((Value::Array(transformed), truncated))
     }
-    let table_info = json_array(
+    let row_limit = state.sync_snapshot_row_limit.max(100);
+    let mut any_truncated = false;
+    let (table_info, t) = json_array(
         &state.pool,
         auth.cafe_id,
+        row_limit,
         meta,
-        "SELECT * FROM table_info WHERE cafe_id = $1",
+        "SELECT id, hash_id, table_label, capacity, status, position, is_active, created_at, updated_at FROM table_info WHERE cafe_id = $1 ORDER BY id ASC",
     )
     .await?;
-    let categories = json_array(
+    any_truncated |= t;
+    let (categories, t) = json_array(
         &state.pool,
         auth.cafe_id,
+        row_limit,
         meta,
-        "SELECT * FROM menu_categories WHERE cafe_id = $1",
+        "SELECT id, hash_id, name, position, is_active, created_at, updated_at FROM menu_categories WHERE cafe_id = $1 ORDER BY id ASC",
     )
     .await?;
-    let subcategories = json_array(
+    any_truncated |= t;
+    let (subcategories, t) = json_array(
         &state.pool,
         auth.cafe_id,
+        row_limit,
         meta,
-        "SELECT s.* FROM menu_subcategories s JOIN menu_categories c ON c.id = s.category_id WHERE c.cafe_id = $1",
+        "SELECT s.id, s.hash_id, s.category_id, s.name, s.position, s.is_active, s.created_at, s.updated_at FROM menu_subcategories s JOIN menu_categories c ON c.id = s.category_id WHERE c.cafe_id = $1 ORDER BY s.id ASC",
     )
     .await?;
-    let menu_items = json_array(
+    any_truncated |= t;
+    let (menu_items, t) = json_array(
         &state.pool,
         auth.cafe_id,
+        row_limit,
         meta,
-        "SELECT * FROM menu_items WHERE cafe_id = $1",
+        "SELECT id, hash_id, category_id, subcategory_id, name, description, cost_price, selling_price, is_today_available, is_active, created_at, updated_at FROM menu_items WHERE cafe_id = $1 ORDER BY id ASC",
     )
     .await?;
-    let menu_item_variations = json_array(
+    any_truncated |= t;
+    let (menu_item_variations, t) = json_array(
         &state.pool,
         auth.cafe_id,
+        row_limit,
         meta,
-        "SELECT v.* FROM menu_item_variations v JOIN menu_items i ON i.id = v.menu_item_id WHERE i.cafe_id = $1",
+        "SELECT v.id, v.hash_id, v.menu_item_id, v.name, v.cost_price, v.selling_price, v.is_active, v.created_at, v.updated_at FROM menu_item_variations v JOIN menu_items i ON i.id = v.menu_item_id WHERE i.cafe_id = $1 ORDER BY v.id ASC",
     )
     .await?;
-    let customers = json_array(
+    any_truncated |= t;
+    let (customers, t) = json_array(
         &state.pool,
         auth.cafe_id,
+        row_limit,
         meta,
-        "SELECT * FROM customers WHERE cafe_id = $1",
+        "SELECT id, hash_id, name, phone, email, notes, is_active, created_at, updated_at FROM customers WHERE cafe_id = $1 ORDER BY id ASC",
     )
     .await?;
-    let inventory = json_array(
+    any_truncated |= t;
+    let (inventory, t) = json_array(
         &state.pool,
         auth.cafe_id,
+        row_limit,
         meta,
-        "SELECT * FROM inventory WHERE cafe_id = $1",
+        "SELECT id, hash_id, item_name, unit, quantity, min_threshold, cost_per_unit, purchase_price, supplier_name, is_active, created_at, updated_at FROM inventory WHERE cafe_id = $1 ORDER BY id ASC",
     )
     .await?;
-    let orders = json_array(
+    any_truncated |= t;
+    let (orders, t) = json_array(
         &state.pool,
         auth.cafe_id,
+        row_limit,
         meta,
-        "SELECT * FROM orders WHERE cafe_id = $1 AND is_deleted = FALSE",
+        "SELECT id, hash_id, order_number, table_id, customer_id, order_type, order_status, subtotal, tax_amount, discount_amount, total_amount, notes, created_at, updated_at FROM orders WHERE cafe_id = $1 AND is_deleted = FALSE ORDER BY created_at DESC, id DESC",
     )
     .await?;
-    let order_items = json_array(
+    any_truncated |= t;
+    let (order_items, t) = json_array(
         &state.pool,
         auth.cafe_id,
+        row_limit,
         meta,
-        "SELECT oi.* FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE oi.cafe_id = $1 AND o.is_deleted = FALSE",
+        "SELECT oi.id, oi.hash_id, oi.order_id, oi.menu_item_id, oi.variation_id, oi.item_name, oi.quantity, oi.unit_price, oi.total_price, oi.notes, oi.created_at, oi.updated_at FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE oi.cafe_id = $1 AND o.is_deleted = FALSE ORDER BY oi.id ASC",
     )
     .await?;
-    let invoices = json_array(
+    any_truncated |= t;
+    let (invoices, t) = json_array(
         &state.pool,
         auth.cafe_id,
+        row_limit,
         meta,
-        "SELECT * FROM invoices WHERE cafe_id = $1 AND is_deleted = FALSE",
+        "SELECT id, hash_id, invoice_number, order_id, customer_id, subtotal, tax_amount, discount_amount, total_amount, amount_paid, payment_status, status, created_at, updated_at FROM invoices WHERE cafe_id = $1 AND is_deleted = FALSE ORDER BY created_at DESC, id DESC",
     )
     .await?;
-    let invoice_items = json_array(
+    any_truncated |= t;
+    let (invoice_items, t) = json_array(
         &state.pool,
         auth.cafe_id,
+        row_limit,
         meta,
-        "SELECT ii.* FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE ii.cafe_id = $1 AND i.is_deleted = FALSE",
+        "SELECT ii.id, ii.hash_id, ii.invoice_id, ii.menu_item_id, ii.item_name, ii.quantity, ii.unit_price, ii.total_price, ii.created_at, ii.updated_at FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE ii.cafe_id = $1 AND i.is_deleted = FALSE ORDER BY ii.id ASC",
     )
     .await?;
-    let payment_methods = json_array(
+    any_truncated |= t;
+    let (payment_methods, t) = json_array(
         &state.pool,
         auth.cafe_id,
+        row_limit,
         meta,
-        "SELECT * FROM payment_methods WHERE cafe_id = $1",
+        "SELECT id, hash_id, name, is_active, created_at, updated_at FROM payment_methods WHERE cafe_id = $1 ORDER BY id ASC",
     )
     .await?;
-    let payment_modes = json_array(
+    any_truncated |= t;
+    let (payment_modes, t) = json_array(
         &state.pool,
         auth.cafe_id,
+        row_limit,
         meta,
-        "SELECT * FROM payment_modes WHERE cafe_id = $1",
+        "SELECT id, hash_id, name, is_active, created_at, updated_at FROM payment_modes WHERE cafe_id = $1 ORDER BY id ASC",
     )
     .await?;
-    let waitlist = json_array(
+    any_truncated |= t;
+    let (waitlist, t) = json_array(
         &state.pool,
         auth.cafe_id,
+        row_limit,
         meta,
-        "SELECT * FROM walk_in_waitlist WHERE cafe_id = $1",
+        "SELECT id, hash_id, party_name, party_size, phone, status, notes, created_at, updated_at FROM walk_in_waitlist WHERE cafe_id = $1 ORDER BY created_at DESC, id DESC",
     )
     .await?;
+    any_truncated |= t;
+    let now = chrono::Utc::now();
     let array_len = |value: &Value| value.as_array().map_or(0, Vec::len);
     Ok(success(
         meta,
         StatusCode::OK,
         "Synchronization snapshot retrieved successfully.",
         serde_json::json!({
+            "version": 1,
+            "snapshotVersion": "1.0.0",
+            "exportedAt": now,
+            "serverTimestamp": now,
+            "truncated": any_truncated,
             "table_info": table_info,
             "categories": categories,
             "subcategories": subcategories,
@@ -577,7 +628,7 @@ async fn snapshot(
                 "inventory": array_len(&inventory),
                 "waitlist": array_len(&waitlist),
             },
-            "server_time": chrono::Utc::now()
+            "server_time": now
         }),
     ))
 }
@@ -947,14 +998,13 @@ async fn batch_chunk(
                 }
                 Err(error) => {
                     let (code, message) = error.sync_failure();
-                    if let Some(mutation_id) = mutation_id {
-                        failures.push(serde_json::json!({
-                            "mutationId": mutation_id,
-                            "recordHashId": record_hash_id,
-                            "code": code,
-                            "message": message,
-                        }));
-                    }
+                    failures.push(build_batch_failure_entry(
+                        mutation_id,
+                        index,
+                        record_hash_id,
+                        code,
+                        message,
+                    ));
                     update_sync_queue_item(
                         &state,
                         auth.cafe_id,
@@ -1540,5 +1590,78 @@ mod tests {
         assert_eq!(request.chunk_index, 1);
         assert_eq!(request.total_chunks, 1);
         assert_eq!(request.orders.expect("orders should be present").len(), 1);
+    }
+}
+
+fn transform_snapshot_row(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (key, val) in map {
+                if matches!(key.as_str(), "cafe_id" | "created_by" | "updated_by") {
+                    continue;
+                }
+                out.insert(super::validation::snake_to_camel_key(&key), val);
+            }
+            Value::Object(out)
+        }
+        other => other,
+    }
+}
+
+fn build_batch_failure_entry(
+    mutation_id: Option<i64>,
+    index: usize,
+    record_hash_id: Option<Uuid>,
+    code: &'static str,
+    message: &'static str,
+) -> Value {
+    serde_json::json!({
+        "mutationId": mutation_id,
+        "index": index,
+        "recordHashId": record_hash_id,
+        "code": code,
+        "message": message,
+    })
+}
+
+#[cfg(test)]
+mod sync_hardening_tests {
+    use super::{build_batch_failure_entry, transform_snapshot_row};
+    use uuid::Uuid;
+
+    #[test]
+    fn transform_snapshot_row_strips_audit_cols_and_camel_cases() {
+        let input = serde_json::json!({
+            "id": 7,
+            "hash_id": "00000000-0000-4000-8000-000000000001",
+            "cafe_id": 99,
+            "created_by": 1,
+            "updated_by": 2,
+            "table_label": "T1",
+            "category_id": 3
+        });
+        let output = transform_snapshot_row(input);
+        let obj = output.as_object().expect("transformed row is object");
+        assert!(obj.get("cafe_id").is_none());
+        assert!(obj.get("cafeId").is_none());
+        assert!(obj.get("createdBy").is_none());
+        assert!(obj.get("updatedBy").is_none());
+        assert_eq!(obj.get("id").and_then(|v| v.as_i64()), Some(7));
+        assert!(obj.get("hashId").is_some());
+        assert_eq!(obj.get("tableLabel").and_then(|v| v.as_str()), Some("T1"));
+        assert_eq!(obj.get("categoryId").and_then(|v| v.as_i64()), Some(3));
+    }
+
+    #[test]
+    fn build_batch_failure_entry_works_without_mutation_id() {
+        let hash = Uuid::new_v4();
+        let entry = build_batch_failure_entry(None, 3, Some(hash), "VALIDATION_ERROR", "bad row");
+        assert_eq!(entry.get("index").and_then(|v| v.as_u64()), Some(3));
+        assert!(entry.get("mutationId").is_some_and(|v| v.is_null()));
+        assert_eq!(
+            entry.get("code").and_then(|v| v.as_str()),
+            Some("VALIDATION_ERROR")
+        );
     }
 }

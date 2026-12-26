@@ -1,0 +1,15 @@
+[server]
+port = 8081
+worker_threads = 1
+max_in_flight_requests = 64
+sync_snapshot_row_limit = 2000
+max_report_days = 366
+
+[database]
+max_connections = 5
+min_connections = 1
+
+[auth]
+argon2_memory_kib = 19456
+argon2_iterations = 2
+max_concurrent_password_hashes = 1

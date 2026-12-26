@@ -9,7 +9,7 @@ use crate::{
     config::AppConfig,
     database,
     http::{AppState, router},
-    security::TokenService,
+    security::{PasswordService, TokenService},
 };
 
 pub async fn run(config: AppConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -19,18 +19,17 @@ pub async fn run(config: AppConfig) -> Result<(), Box<dyn Error + Send + Sync>> 
     let redis = RedisClient::open(config.redis.url.as_str())?;
     let tokens = TokenService::new(
         config.auth.jwt_secret.as_bytes(),
-        config.auth.jwt_issuer,
-        config.auth.jwt_audience,
+        config.auth.jwt_issuer.clone(),
+        config.auth.jwt_audience.clone(),
         config.auth.access_token_ttl_seconds,
     )?;
+    let passwords = PasswordService::new(
+        config.auth.argon2_memory_kib,
+        config.auth.argon2_iterations,
+        config.auth.max_concurrent_password_hashes,
+    )?;
 
-    let app_state = AppState::new(
-        pool,
-        redis,
-        tokens,
-        config.rate_limit,
-        config.server.trusted_proxy_ips,
-    );
+    let app_state = AppState::from_config(pool, redis, tokens, passwords, &config);
     app_state.initialize_rate_limiter().await?;
     let app = router(app_state, config.server.max_request_body_bytes);
 
@@ -113,14 +112,16 @@ pub async fn bootstrap_admin(config: AppConfig) -> Result<(), Box<dyn Error + Se
         .bind(&cafe_name)
         .execute(&mut *transaction)
         .await?;
-    let role_id = sqlx::query_scalar::<_, i64>("SELECT id FROM roles WHERE name = 'owner'")
-        .fetch_one(&mut *transaction)
-        .await?;
-    sqlx::query(
+    let role_id =
+        sqlx::query_scalar::<_, i64>("SELECT id FROM roles WHERE LOWER(name) = 'owner' LIMIT 1")
+            .fetch_one(&mut *transaction)
+            .await?;
+    let user_id = sqlx::query_scalar::<_, i64>(
         r#"
         INSERT INTO user_logins
             (cafe_id, first_name, last_name, username, email, password_hash, role_id)
         VALUES ($1, $2, $3, $4, $5, $6, $7)
+        RETURNING id
         "#,
     )
     .bind(cafe_id)
@@ -129,6 +130,17 @@ pub async fn bootstrap_admin(config: AppConfig) -> Result<(), Box<dyn Error + Se
     .bind(username)
     .bind(email)
     .bind(password_hash)
+    .bind(role_id)
+    .fetch_one(&mut *transaction)
+    .await?;
+    sqlx::query(
+        r#"
+        INSERT INTO user_roles (user_id, role_id)
+        VALUES ($1, $2)
+        ON CONFLICT DO NOTHING
+        "#,
+    )
+    .bind(user_id)
     .bind(role_id)
     .execute(&mut *transaction)
     .await?;

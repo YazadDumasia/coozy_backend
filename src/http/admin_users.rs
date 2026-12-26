@@ -497,6 +497,9 @@ async fn update_user_status(
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    if !request.is_active {
+        auth::blacklist_user_before(&state, user_hash_id, chrono::Utc::now().timestamp()).await;
+    }
     Ok(success(
         meta,
         StatusCode::OK,

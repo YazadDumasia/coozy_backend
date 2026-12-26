@@ -3,6 +3,14 @@ host = "0.0.0.0"
 port = 8080
 max_request_body_bytes = 1048576
 trusted_proxy_ips = []
+worker_threads = 2
+max_in_flight_requests = 512
+request_timeout_seconds = 30
+enable_docs = false
+cors_allowed_origins = ["http://localhost", "http://localhost:3000", "http://localhost:8080", "http://localhost:8081", "https://localhost"]
+sync_snapshot_row_limit = 5000
+max_report_days = 730
+failure_log_retention_days = 30
 
 [database]
 url = ""
@@ -22,6 +30,10 @@ jwt_secret = ""
 jwt_issuer = "coozy-backend"
 jwt_audience = "coozy-flutter"
 access_token_ttl_seconds = 900
+argon2_memory_kib = 65536
+argon2_iterations = 3
+max_concurrent_password_hashes = 2
+allow_legacy_ws_query_token = false
 
 [rate_limit]
 per_ip_per_minute = 600

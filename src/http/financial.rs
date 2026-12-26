@@ -1168,3 +1168,97 @@ async fn calculate(
         due_amount: grand_total,
     })
 }
+
+fn validate_offline_invoice_mutation(
+    operation: &str,
+    payload: &OfflineInvoiceMutationPayload,
+    meta: RequestMeta,
+) -> Result<(), ApiError> {
+    if matches!(operation, "UPDATE" | "VOID" | "REFUND") && payload.idempotency_key.is_none() {
+        return Err(ApiError::validation(
+            meta,
+            "idempotencyKey is required for UPDATE, VOID, and REFUND invoice mutations.",
+            "idempotencyKey",
+        ));
+    }
+    if let Some(tenders) = &payload.tenders {
+        if tenders.is_empty() || tenders.len() > 20 {
+            return Err(ApiError::validation(
+                meta,
+                "tenders must contain between 1 and 20 entries.",
+                "tenders",
+            ));
+        }
+        for tender in tenders {
+            super::validation::trim_non_empty(
+                meta,
+                "paymentMethodName",
+                &tender.payment_method_name,
+                100,
+            )?;
+            super::validation::validate_positive_decimal(meta, "amount", tender.amount)?;
+            if let Some(reference) = &tender.transaction_reference {
+                if reference.chars().count() > 255 {
+                    return Err(ApiError::validation(
+                        meta,
+                        "transactionReference must not exceed 255 characters.",
+                        "transactionReference",
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(reason) = &payload.reason {
+        if reason.chars().count() > 500 {
+            return Err(ApiError::validation(
+                meta,
+                "reason must not exceed 500 characters.",
+                "reason",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod financial_hardening_tests {
+    use super::{
+        OfflineInvoiceMutationPayload, OfflineTenderPayload, validate_offline_invoice_mutation,
+    };
+    use crate::error::RequestMeta;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+    use uuid::Uuid;
+
+    fn sample_payload(idempotency_key: Option<Uuid>) -> OfflineInvoiceMutationPayload {
+        OfflineInvoiceMutationPayload {
+            hash_id: Uuid::new_v4(),
+            idempotency_key,
+            order_hash_id: None,
+            discount_amount: None,
+            tax_percentage: None,
+            tip_amount: None,
+            tip_percentage: None,
+            tenders: None,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn offline_invoice_requires_idempotency_key_for_mutations() {
+        let meta = RequestMeta {
+            transaction_id: Uuid::new_v4(),
+        };
+        assert!(validate_offline_invoice_mutation("UPDATE", &sample_payload(None), meta).is_err());
+        assert!(validate_offline_invoice_mutation("VOID", &sample_payload(None), meta).is_err());
+        assert!(validate_offline_invoice_mutation("REFUND", &sample_payload(None), meta).is_err());
+        assert!(validate_offline_invoice_mutation("CREATE", &sample_payload(None), meta).is_ok());
+        let mut p = sample_payload(Some(Uuid::new_v4()));
+        p.tenders = Some(vec![OfflineTenderPayload {
+            payment_method_name: "Cash".to_owned(),
+            amount: Decimal::from_str("10.00").unwrap(),
+            transaction_reference: None,
+        }]);
+        assert!(validate_offline_invoice_mutation("UPDATE", &p, meta).is_ok());
+    }
+}

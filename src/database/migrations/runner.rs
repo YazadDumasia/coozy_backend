@@ -11,7 +11,7 @@ pub(crate) struct Migration {
     pub sql: &'static str,
 }
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 10;
+pub const CURRENT_SCHEMA_VERSION: i64 = 11;
 const ADVISORY_LOCK_KEY: i64 = 0x434f_4f5a_594d_4947;
 
 #[derive(Debug, Error)]

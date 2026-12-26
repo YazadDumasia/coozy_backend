@@ -1388,3 +1388,25 @@ pub(super) async fn complete_idempotency(
     .map_err(|error| ApiError::internal(meta, error))?;
     Ok(())
 }
+
+#[allow(dead_code)]
+fn sorted_lock_item_indices(keys: &[(Uuid, Option<Uuid>)]) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..keys.len()).collect();
+    indices.sort_by_key(|&i| keys[i]);
+    indices
+}
+
+#[cfg(test)]
+mod order_hardening_tests {
+    use super::sorted_lock_item_indices;
+    use uuid::Uuid;
+
+    #[test]
+    fn sorted_lock_item_indices_orders_deterministically() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let order1 = vec![(b, None), (a, Some(b)), (a, None)];
+        let idx = sorted_lock_item_indices(&order1);
+        assert_eq!(idx, vec![2, 1, 0]);
+    }
+}

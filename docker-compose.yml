@@ -1,6 +1,8 @@
 services:
   postgres:
     image: postgres:17-alpine
+    command: ["postgres", "-c", "shared_buffers=32MB", "-c", "max_connections=25"]
+    mem_limit: ${COOZY_POSTGRES_MEM_LIMIT:-192m}
     environment:
       POSTGRES_DB: coozy
       POSTGRES_USER: coozy
@@ -17,7 +19,8 @@ services:
 
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--requirepass", "${COOZY_REDIS_PASSWORD:?set COOZY_REDIS_PASSWORD}"]
+    command: ["sh", "-c", "exec redis-server --appendonly yes --maxmemory 48mb --maxmemory-policy allkeys-lru --requirepass \"$REDISCLI_AUTH\""]
+    mem_limit: ${COOZY_REDIS_MEM_LIMIT:-64m}
     environment:
       REDISCLI_AUTH: ${COOZY_REDIS_PASSWORD:?set COOZY_REDIS_PASSWORD}
     ports:
@@ -33,12 +36,14 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    mem_limit: ${COOZY_API_MEM_LIMIT:-160m}
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
     environment:
+      COOZY_PROFILE: ${COOZY_PROFILE:-low-resource}
       COOZY__SERVER__HOST: 0.0.0.0
       COOZY__SERVER__PORT: 8080
       COOZY__DATABASE__URL: postgres://coozy:${COOZY_POSTGRES_PASSWORD:?set COOZY_POSTGRES_PASSWORD}@postgres:5432/coozy
@@ -47,7 +52,7 @@ services:
       COOZY__AUTH__JWT_ISSUER: coozy-backend
       COOZY__AUTH__JWT_AUDIENCE: coozy-flutter
     ports:
-      - "${COOZY_API_BIND_ADDRESS:-127.0.0.1}:8080:8080"
+      - "${COOZY_API_BIND_ADDRESS:-127.0.0.1}:${COOZY_API_PORT:-8081}:8080"
     init: true
     read_only: true
     tmpfs:

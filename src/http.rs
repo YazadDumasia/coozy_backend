@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::time::Duration;
 use std::{collections::HashSet, net::IpAddr, sync::Arc};
 
@@ -15,17 +16,17 @@ use redis::Client as RedisClient;
 use redis::aio::ConnectionManager;
 use serde::Serialize;
 use sqlx::PgPool;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 use tokio::time::timeout;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
 use uuid::Uuid;
 
 use crate::{
-    config::RateLimitConfig,
+    config::{AppConfig, RateLimitConfig},
     database::CURRENT_SCHEMA_VERSION,
     error::{ApiError, FailureCode, RequestMeta},
-    security::TokenService,
+    security::{PasswordService, TokenService},
 };
 
 mod admin_users;
@@ -42,8 +43,10 @@ mod orders;
 mod rate_limit;
 mod remaining;
 mod reports;
+mod security_alerts;
 mod sync;
 mod tables;
+mod validation;
 mod waitlist;
 mod websocket;
 
@@ -53,9 +56,18 @@ pub struct AppState {
     redis: RedisClient,
     schema_version: i64,
     tokens: Arc<TokenService>,
+    passwords: Arc<PasswordService>,
     rate_limit: RateLimitConfig,
     trusted_proxy_ips: Arc<HashSet<IpAddr>>,
     rate_limit_redis: Arc<OnceCell<ConnectionManager>>,
+    cors_allowed_origins: Arc<Vec<String>>,
+    enable_docs: bool,
+    allow_legacy_ws_query_token: bool,
+    max_in_flight_requests: usize,
+    request_timeout_seconds: u64,
+    sync_snapshot_row_limit: i64,
+    max_report_days: i64,
+    failure_log_retention_days: u32,
 }
 
 impl AppState {
@@ -66,14 +78,58 @@ impl AppState {
         rate_limit: RateLimitConfig,
         trusted_proxy_ips: Vec<IpAddr>,
     ) -> Self {
+        let passwords =
+            PasswordService::new(65_536, 3, 2).expect("default Argon2id parameters are valid");
         Self {
             pool,
             redis,
             schema_version: CURRENT_SCHEMA_VERSION,
             tokens: Arc::new(tokens),
+            passwords: Arc::new(passwords),
             rate_limit,
             trusted_proxy_ips: Arc::new(trusted_proxy_ips.into_iter().collect()),
             rate_limit_redis: Arc::new(OnceCell::new()),
+            cors_allowed_origins: Arc::new(vec![
+                "http://localhost".to_owned(),
+                "http://localhost:3000".to_owned(),
+                "http://localhost:8080".to_owned(),
+                "http://localhost:8081".to_owned(),
+                "https://localhost".to_owned(),
+            ]),
+            enable_docs: false,
+            allow_legacy_ws_query_token: false,
+            max_in_flight_requests: 512,
+            request_timeout_seconds: 30,
+            sync_snapshot_row_limit: 5_000,
+            max_report_days: 730,
+            failure_log_retention_days: 30,
+        }
+    }
+
+    pub fn from_config(
+        pool: PgPool,
+        redis: RedisClient,
+        tokens: TokenService,
+        passwords: PasswordService,
+        config: &AppConfig,
+    ) -> Self {
+        Self {
+            pool,
+            redis,
+            schema_version: CURRENT_SCHEMA_VERSION,
+            tokens: Arc::new(tokens),
+            passwords: Arc::new(passwords),
+            rate_limit: config.rate_limit,
+            trusted_proxy_ips: Arc::new(config.server.trusted_proxy_ips.iter().copied().collect()),
+            rate_limit_redis: Arc::new(OnceCell::new()),
+            cors_allowed_origins: Arc::new(config.server.cors_allowed_origins.clone()),
+            enable_docs: config.server.enable_docs,
+            allow_legacy_ws_query_token: config.auth.allow_legacy_ws_query_token,
+            max_in_flight_requests: config.server.max_in_flight_requests,
+            request_timeout_seconds: config.server.request_timeout_seconds,
+            sync_snapshot_row_limit: config.server.sync_snapshot_row_limit,
+            max_report_days: config.server.max_report_days,
+            failure_log_retention_days: config.server.failure_log_retention_days,
         }
     }
 
@@ -81,15 +137,23 @@ impl AppState {
         &self.tokens
     }
 
-    pub async fn initialize_rate_limiter(&self) -> Result<(), redis::RedisError> {
-        self.rate_limit_connection().await.map(|_| ())
+    pub fn password_service(&self) -> &PasswordService {
+        &self.passwords
     }
 
-    async fn rate_limit_connection(&self) -> Result<ConnectionManager, redis::RedisError> {
+    pub async fn initialize_rate_limiter(&self) -> Result<(), redis::RedisError> {
+        self.redis_connection().await.map(|_| ())
+    }
+
+    pub(super) async fn redis_connection(&self) -> Result<ConnectionManager, redis::RedisError> {
         self.rate_limit_redis
             .get_or_try_init(|| self.redis.get_connection_manager())
             .await
             .cloned()
+    }
+
+    async fn rate_limit_connection(&self) -> Result<ConnectionManager, redis::RedisError> {
+        self.redis_connection().await
     }
 }
 
@@ -116,15 +180,22 @@ struct RequestActor {
 pub fn router(state: AppState, max_body_bytes: usize) -> Router {
     let failure_logging_state = state.clone();
     let rate_limit_state = state.clone();
-    let protected_observability = Router::new()
-        .route("/api/v1/openapi.json", get(openapi))
-        .route("/swagger-ui", get(swagger_ui))
-        .route("/metrics", get(metrics))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::authenticate,
-        ));
-    Router::new()
+    let request_context_state = state.clone();
+    let concurrency_state = state.clone();
+    let allowed_origins: Vec<HeaderValue> = state
+        .cors_allowed_origins
+        .iter()
+        .filter_map(|origin| HeaderValue::from_str(origin.trim()).ok())
+        .collect();
+    let mut protected_observability = Router::new().route("/metrics", get(metrics));
+    if state.enable_docs {
+        protected_observability =
+            protected_observability.route("/api/v1/openapi.json", get(openapi));
+    }
+    let protected_observability = protected_observability.route_layer(
+        middleware::from_fn_with_state(state.clone(), auth::authenticate),
+    );
+    let mut app = Router::new()
         .merge(auth::routes(state.clone()))
         .merge(admin_users::routes(state.clone()))
         .merge(api_keys::routes(state.clone()))
@@ -143,17 +214,18 @@ pub fn router(state: AppState, max_body_bytes: usize) -> Router {
         .merge(remaining::routes(state.clone()))
         .merge(protected_observability)
         .route("/healthz", get(liveness))
-        .route("/readyz", get(readiness))
-        .fallback(not_found)
+        .route("/readyz", get(readiness));
+    if state.enable_docs {
+        app = app
+            .route("/swagger-ui", get(swagger_ui))
+            .route("/swagger-ui/app.js", get(swagger_ui_js))
+            .route("/swagger-ui/style.css", get(swagger_ui_css));
+    }
+    app.fallback(not_found)
         .with_state(state)
         .layer(
             CorsLayer::new()
-                .allow_origin(AllowOrigin::list([
-                    HeaderValue::from_static("http://localhost"),
-                    HeaderValue::from_static("http://localhost:3000"),
-                    HeaderValue::from_static("http://localhost:8080"),
-                    HeaderValue::from_static("https://localhost"),
-                ]))
+                .allow_origin(AllowOrigin::list(allowed_origins))
                 .allow_methods([
                     Method::GET,
                     Method::POST,
@@ -187,12 +259,19 @@ pub fn router(state: AppState, max_body_bytes: usize) -> Router {
                 )
             }),
         )
+        .layer(middleware::from_fn_with_state(
+            concurrency_state,
+            http_concurrency_and_timeout,
+        ))
         .layer(middleware::from_fn(normalize_framework_errors))
         .layer(middleware::from_fn_with_state(
             rate_limit_state,
             enforce_rate_limit,
         ))
-        .layer(middleware::from_fn(request_context))
+        .layer(middleware::from_fn_with_state(
+            request_context_state,
+            request_context,
+        ))
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn_with_state(
             failure_logging_state,
@@ -245,7 +324,11 @@ async fn enforce_rate_limit(
         ("ip", state.rate_limit.per_ip_per_minute),
         ("login", state.rate_limit.login_per_minute),
     ];
-    let policy_count = if path == "/api/v1/auth/login" { 2 } else { 1 };
+    let is_sensitive_auth_route = matches!(
+        path,
+        "/api/v1/auth/login" | "/api/v1/auth/refresh" | "/api/v1/auth/register"
+    );
+    let policy_count = if is_sensitive_auth_route { 2 } else { 1 };
     let mut decisions = [None, None];
 
     for (index, (namespace, limit)) in policies.iter().take(policy_count).enumerate() {
@@ -262,6 +345,26 @@ async fn enforce_rate_limit(
             }
         };
         if !decision.allowed {
+            security_alerts::emit_red_alert(
+                &state,
+                security_alerts::RedAlertEvent {
+                    alert_kind: "ip_rate_limit_exceeded",
+                    dedup_key: format!("{namespace}:{peer}"),
+                    title: "Red Alert: IP/Auth rate limit exceeded".to_string(),
+                    body: format!(
+                        "Client {peer} exceeded {namespace} rate limit ({limit}/min) on {path}."
+                    ),
+                    cafe_id: None,
+                    actor_user_id: None,
+                    transaction_id: meta.transaction_id,
+                    metadata: serde_json::json!({
+                        "namespace": namespace,
+                        "peer": peer,
+                        "limit": limit,
+                        "path": path,
+                    }),
+                },
+            );
             let mut response = ApiError::rate_limited(meta).into_response();
             rate_limit::set_headers(response.headers_mut(), *limit, decision);
             return response;
@@ -413,155 +516,83 @@ async fn liveness(Extension(meta): Extension<RequestMeta>) -> impl IntoResponse 
 }
 
 async fn openapi(Extension(meta): Extension<RequestMeta>) -> impl IntoResponse {
-    let mut paths = match serde_json::json!({
-        "/api/v1/auth/login": {"post": {"tags": ["authentication"]}},
-        "/api/v1/auth/register": {"post": {"tags": ["authentication"]}},
-        "/api/v1/auth/refresh": {"post": {"tags": ["authentication"]}},
-        "/api/v1/auth/change-password": {"post": {"tags": ["authentication"]}},
-        "/api/v1/auth/logout": {"post": {"tags": ["authentication"]}},
-        "/api/v1/auth/sessions": {"get": {"tags": ["authentication"]}},
-        "/api/v1/admin/api-keys": {"get": {"post": {}}, "post": {"tags": ["api keys"]}},
-        "/api/v1/tables": {"get": {"tags": ["tables"]}, "post": {"tags": ["tables"]}},
-        "/api/v1/menu/categories": {"get": {"tags": ["menu"], "parameters": [{"name": "search", "in": "query", "schema": {"type": "string"}}]}, "post": {"tags": ["menu"]}},
-        "/api/v1/menu/items": {"get": {"tags": ["menu"], "parameters": [{"name": "search", "in": "query", "schema": {"type": "string"}}]}, "post": {"tags": ["menu"]}},
-        "/api/v1/menu/items/reorder": {"put": {"tags": ["menu"]}},
-        "/api/v1/customers": {"get": {"tags": ["customers"], "parameters": [{"name": "search", "in": "query", "schema": {"type": "string"}}]}, "post": {"tags": ["customers"]}},
-        "/api/v1/reservations": {"get": {"tags": ["reservations"]}, "post": {"tags": ["reservations"]}},
-        "/api/v1/waitlist": {"get": {"tags": ["waitlist"]}, "post": {"tags": ["waitlist"]}},
-        "/api/v1/orders": {"get": {"tags": ["orders"]}, "post": {"tags": ["orders"]}},
-        "/api/v1/notifications": {"get": {"tags": ["notifications"]}},
-        "/api/v1/notifications/{notification_id}/read": {"patch": {"tags": ["notifications"]}},
-        "/api/v1/notifications/read-all": {"patch": {"tags": ["notifications"]}},
-        "/api/v1/kitchen/items/{item_id}/status": {"patch": {"tags": ["kds"]}},
-        "/api/v1/checkout/calculate": {"post": {"tags": ["financial"]}},
-        "/api/v1/checkout/split-bill/preview": {"post": {"tags": ["financial"]}},
-        "/api/v1/invoices": {"post": {"tags": ["financial"]}},
-        "/api/v1/invoices/{invoice_id}": {"get": {"tags": ["financial"]}},
-        "/api/v1/inventory": {"get": {"tags": ["inventory"]}, "post": {"tags": ["inventory"]}},
-        "/api/v1/inventory/adjust": {"post": {"tags": ["inventory"]}},
-        "/api/v1/staff/employees": {"get": {"tags": ["operations"]}},
-        "/api/v1/attendance/check-in": {"post": {"tags": ["operations"]}},
-        "/api/v1/attendance/check-out": {"post": {"tags": ["operations"]}},
-        "/api/v1/staff/leaves": {"get": {"tags": ["operations"]}, "post": {"tags": ["operations"]}},
-        "/api/v1/expenditures": {"get": {"tags": ["operations"]}, "post": {"tags": ["operations"]}},
-        "/api/v1/recipes": {"get": {"tags": ["operations"]}, "post": {"tags": ["operations"]}},
-        "/api/v1/reports/{report_name}": {"get": {"tags": ["reports"]}},
-        "/api/v1/sync/snapshot": {"get": {"tags": ["sync"]}},
-        "/api/v1/sync/pull": {"get": {"tags": ["sync"]}},
-        "/api/v1/sync/push": {"post": {"tags": ["sync"]}},
-        "/api/v1/ws/kitchen": {"get": {"tags": ["kds"], "description": "WebSocket upgrade"}}
-    }) {
-        serde_json::Value::Object(paths) => paths,
-        _ => {
-            return ApiError::internal(meta, "OpenAPI paths must be an object").into_response();
-        }
-    };
-    let admin_paths = match serde_json::json!({
-        "/api/v1/admin/users": {
-            "get": {
-                "tags": ["user management"],
-                "description": "Requires users:manage or system:admin. Search is case-insensitive prefix search; pagination uses next_cursor.",
-                "parameters": [
-                    {"name": "search", "in": "query", "schema": {"type": "string"}},
-                    {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100}},
-                    {"name": "cursor", "in": "query", "schema": {"type": "string", "format": "uuid"}},
-                    {"name": "include_inactive", "in": "query", "schema": {"type": "boolean"}}
-                ],
-                "security": [{"bearerAuth": []}]
-            },
-            "post": {
-                "tags": ["user management"],
-                "description": "Creates a cafe account. Requires users:manage or system:admin; assigned role permissions must be delegable by the caller.",
-                "security": [{"bearerAuth": []}]
-            }
-        },
-        "/api/v1/admin/users/{user_hash_id}": {
-            "patch": {"tags": ["user management"], "description": "Updates profile fields within the authenticated cafe.", "security": [{"bearerAuth": []}]},
-            "delete": {"tags": ["user management"], "description": "Soft-deactivates the user and revokes sessions.", "security": [{"bearerAuth": []}]}
-        },
-        "/api/v1/admin/users/{user_hash_id}/status": {
-            "patch": {"tags": ["user management"], "description": "Activates or deactivates the user; prevents removing the last active user administrator.", "security": [{"bearerAuth": []}]}
-        },
-        "/api/v1/admin/users/{user_hash_id}/roles": {
-            "put": {"tags": ["RBAC"], "description": "Replaces role assignments. Delegation cannot exceed the caller's permissions.", "security": [{"bearerAuth": []}]}
-        },
-        "/api/v1/admin/users/{user_hash_id}/permissions": {
-            "get": {"tags": ["RBAC"], "description": "Returns effective and directly assigned permissions for a user in the authenticated cafe.", "security": [{"bearerAuth": []}]},
-            "put": {
-                "tags": ["RBAC"],
-                "description": "Replaces directly assigned permissions. Requires users:manage or system:admin; grants cannot exceed the caller's permissions. Superuser may assign any defined permission. Send an empty permission_ids array to remove all direct grants.",
-                "security": [{"bearerAuth": []}],
-                "requestBody": {
-                    "required": true,
-                    "content": {
-                        "application/json": {
-                            "schema": {
-                                "type": "object",
-                                "required": ["permission_ids"],
-                                "properties": {
-                                    "permission_ids": {
-                                        "type": "array",
-                                        "maxItems": 100,
-                                        "uniqueItems": true,
-                                        "items": {"type": "integer", "minimum": 1}
-                                    }
-                                },
-                                "additionalProperties": false
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        "/api/v1/admin/roles": {
-            "get": {"tags": ["RBAC"], "description": "Lists roles assignable by the authenticated user.", "security": [{"bearerAuth": []}]},
-            "post": {"tags": ["RBAC"], "description": "Creates a global custom role. Superuser only.", "security": [{"bearerAuth": []}]}
-        },
-        "/api/v1/admin/roles/{role_id}": {
-            "patch": {"tags": ["RBAC"], "description": "Updates a global custom role. Superuser only.", "security": [{"bearerAuth": []}]},
-            "delete": {"tags": ["RBAC"], "description": "Deletes an unassigned global custom role. Superuser only.", "security": [{"bearerAuth": []}]}
-        },
-        "/api/v1/admin/roles/{role_id}/permissions": {
-            "get": {"tags": ["RBAC"], "description": "Returns permission IDs, names, and descriptions for an assignable role.", "security": [{"bearerAuth": []}]},
-            "put": {"tags": ["RBAC"], "description": "Replaces role permissions. Superuser only; built-in superuser grants are immutable.", "security": [{"bearerAuth": []}]}
-        },
-        "/api/v1/admin/permissions": {
-            "get": {"tags": ["RBAC"], "description": "Lists permission IDs, names, and descriptions.", "security": [{"bearerAuth": []}]},
-            "post": {"tags": ["RBAC"], "description": "Creates a global permission and grants it to administrator, owner, superuser, and manager roles. Superuser only.", "security": [{"bearerAuth": []}]}
-        }
-    }) {
-        serde_json::Value::Object(paths) => paths,
-        _ => {
-            return ApiError::internal(meta, "OpenAPI admin paths must be an object")
-                .into_response();
-        }
-    };
-    paths.extend(admin_paths);
-    let paths = serde_json::Value::Object(paths);
-    success(
-        meta,
-        StatusCode::OK,
-        "OpenAPI document retrieved successfully.",
-        serde_json::json!({
-            "openapi": "3.1.0",
-            "info": {"title": "Coozy The Cafe API", "version": "1.0.0"},
-            "servers": [{"url": "/"}],
-            "components": {
-                "securitySchemes": {
-                    "bearerAuth": {"type": "http", "scheme": "bearer", "bearerFormat": "JWT"}
-                }
-            },
-            "paths": paths
-        }),
-    )
+    match serde_json::from_str::<serde_json::Value>(include_str!("../docs/openapi.json")) {
+        Ok(doc) => success(
+            meta,
+            StatusCode::OK,
+            "OpenAPI document retrieved successfully.",
+            doc,
+        )
+        .into_response(),
+        Err(error) => ApiError::internal(meta, error).into_response(),
+    }
 }
 
-async fn swagger_ui(Extension(_meta): Extension<RequestMeta>) -> impl IntoResponse {
-    let html = r#"<!doctype html><html><head><meta charset="utf-8"><title>Coozy API</title><link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css"></head><body><div id="swagger-ui"></div><script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script><script>SwaggerUIBundle({url:'/api/v1/openapi.json',dom_id:'#swagger-ui'});</script></body></html>"#;
+async fn swagger_ui() -> impl IntoResponse {
+    let html = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Coozy Cafe API Docs</title>
+  <link rel="stylesheet" href="/swagger-ui/style.css">
+</head>
+<body>
+  <main class="container">
+    <h1>Coozy Cafe API Documentation</h1>
+    <p>Enter a Bearer access token to fetch <code>/api/v1/openapi.json</code>.</p>
+    <form id="docs-form">
+      <input id="token-input" type="password" placeholder="Bearer JWT token" autocomplete="off">
+      <button type="submit">Load OpenAPI Spec</button>
+    </form>
+    <pre id="spec-output">Waiting for token...</pre>
+  </main>
+  <script src="/swagger-ui/app.js"></script>
+</body>
+</html>"#;
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
         html,
+    )
+}
+
+async fn swagger_ui_js() -> impl IntoResponse {
+    let js = r#"document.getElementById('docs-form').addEventListener('submit', async function (event) {
+  event.preventDefault();
+  const output = document.getElementById('spec-output');
+  const token = document.getElementById('token-input').value.trim();
+  if (!token) { output.textContent = 'Please provide a Bearer token.'; return; }
+  const txId = crypto.randomUUID();
+  output.textContent = 'Loading...';
+  try {
+    const res = await fetch('/api/v1/openapi.json', {
+      headers: {
+        'Authorization': 'Bearer ' + token,
+        'X-Transaction-ID': txId
+      }
+    });
+    const body = await res.json();
+    output.textContent = JSON.stringify(body.data || body, null, 2);
+  } catch (err) {
+    output.textContent = 'Failed to load spec: ' + err;
+  }
+});"#;
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        js,
+    )
+}
+
+async fn swagger_ui_css() -> impl IntoResponse {
+    let css = "body{font-family:system-ui,sans-serif;margin:2rem;background:#f8fafc;color:#0f172a}.container{max-width:960px;margin:0 auto}input{width:65%;padding:.5rem;margin-right:.5rem}button{padding:.5rem 1rem}pre{background:#fff;border:1px solid #cbd5e1;padding:1rem;overflow:auto;max-height:70vh}";
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        css,
     )
 }
 
@@ -643,7 +674,19 @@ fn success<T: Serialize>(
     response
 }
 
-async fn request_context(mut request: Request<Body>, next: Next) -> Response {
+fn is_public_docs_asset(path: &str, enable_docs: bool) -> bool {
+    enable_docs
+        && matches!(
+            path,
+            "/swagger-ui" | "/swagger-ui/app.js" | "/swagger-ui/style.css"
+        )
+}
+
+async fn request_context(
+    State(state): State<AppState>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
     let transaction_id = parse_transaction_id(
         request
             .headers()
@@ -654,7 +697,7 @@ async fn request_context(mut request: Request<Body>, next: Next) -> Response {
         transaction_id: transaction_id.unwrap_or_else(Uuid::new_v4),
     };
 
-    if transaction_id.is_none() {
+    if transaction_id.is_none() && !is_public_docs_asset(request.uri().path(), state.enable_docs) {
         let response = ApiError::validation(
             meta,
             "X-Transaction-ID must contain a UUIDv4.",
@@ -710,6 +753,54 @@ fn add_transaction_header(mut response: Response, transaction_id: Uuid) -> Respo
             .insert(HeaderName::from_static("x-transaction-id"), value);
     }
     response
+}
+
+fn http_concurrency_semaphore(limit: usize) -> &'static Semaphore {
+    static SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| Semaphore::new(limit.max(1)))
+}
+
+async fn http_concurrency_and_timeout(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if request.uri().path().starts_with("/api/v1/ws/") {
+        return next.run(request).await;
+    }
+    let meta = request
+        .extensions()
+        .get::<RequestMeta>()
+        .copied()
+        .unwrap_or(RequestMeta {
+            transaction_id: Uuid::new_v4(),
+        });
+    let Ok(_permit) = http_concurrency_semaphore(state.max_in_flight_requests).try_acquire() else {
+        return ApiError::service_unavailable(meta).into_response();
+    };
+    let timeout_seconds = state.request_timeout_seconds.max(1);
+    match timeout(Duration::from_secs(timeout_seconds), next.run(request)).await {
+        Ok(response) => response,
+        Err(_) => {
+            tracing::warn!(
+                transaction_id = %meta.transaction_id,
+                timeout_seconds,
+                "HTTP request timed out"
+            );
+            ApiError::service_unavailable(meta).into_response()
+        }
+    }
+}
+
+pub(super) fn should_preserve_inner_ratelimit(
+    existing: &axum::http::HeaderMap,
+    outer_remaining: u64,
+) -> bool {
+    existing
+        .get("ratelimit-remaining")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .is_some_and(|inner_remaining| inner_remaining < outer_remaining)
 }
 
 async fn security_headers(request: Request<Body>, next: Next) -> Response {

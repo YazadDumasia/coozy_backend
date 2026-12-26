@@ -10,10 +10,11 @@ Production-oriented Rust backend for Coozy The Cafe. It uses Axum, Tokio, Postgr
 - Tables, menu, customers, reservations, waitlist, orders, and KDS
 - Decimal checkout calculation, split-bill preview, invoices, tenders, and duplicate-settlement protection
 - Inventory, adjustments, waste, shelf counts, purchases, and reorder suggestions
-- Attendance, leave requests, expenditures, recipes, combos, reports, and synchronization
-- KDS WebSocket distribution through Redis
-- Liveness/readiness probes, transaction IDs, typed errors, Swagger UI, and metrics
-- Redis-backed per-IP, login, authenticated-user, and API-key rate limits
+- Attendance, leave requests, expenditures, recipes, combos, synchronization, 21 BI reports + AI demand insights, and 9 bounded ledger drill-downs
+- KDS WebSocket distribution through Redis with single-use tickets (`POST /api/v1/ws/kitchen/ticket`)
+- Liveness/readiness probes, transaction IDs, typed errors, Swagger UI, OpenAPI 3.1.0 spec, Postman collection, and metrics
+- Redis-backed per-IP, auth-route, authenticated-user, heavy-route, and API-key rate limits plus HTTP concurrency/timeout guards
+- Deduplicated `SECURITY_RED_ALERT` logging, `audit_events`, and owner/admin `security_red_alert` notifications on token reuse or flood spikes
 - Cafe-scoped, durable in-app notifications with role-based inbox access
 - Docker and Docker Compose deployment
 
@@ -229,7 +230,10 @@ curl http://localhost:8080/api/v1/tables \
 ## API documentation and health
 
 - Swagger UI: <http://localhost:8080/swagger-ui>
-- OpenAPI JSON: <http://localhost:8080/api/v1/openapi.json>
+- OpenAPI JSON (live): <http://localhost:8080/api/v1/openapi.json>
+- OpenAPI 3.1.0 spec (static): [`docs/openapi.json`](./docs/openapi.json)
+- Postman Collection (v2.1): [`docs/coozy_backend.postman_collection.json`](./docs/coozy_backend.postman_collection.json)
+- Postman Environment: [`docs/coozy_backend.postman_environment.json`](./docs/coozy_backend.postman_environment.json)
 - Liveness: `http://localhost:8080/healthz`
 - Readiness: `http://localhost:8080/readyz`
 - Metrics: `http://localhost:8080/metrics`
@@ -278,13 +282,13 @@ Representative route groups:
 | Menu | `/api/v1/menu/*`, `/api/v1/sold-out-board/*` |
 | Customers and reservations | `/api/v1/customers/*`, `/api/v1/reservations/*` |
 | Waitlist | `/api/v1/waitlist/*` |
-| Orders and KDS | `/api/v1/orders/*`, `/api/v1/kitchen/*`, `/api/v1/ws/kitchen` |
+| Orders and KDS | `/api/v1/orders/*`, `/api/v1/kitchen/*`, `/api/v1/ws/kitchen/ticket`, `/api/v1/ws/kitchen` |
 | Notifications | `/api/v1/notifications`, `/api/v1/notifications/{id}/read`, `/api/v1/notifications/read-all` |
 | Financial | `/api/v1/checkout/*`, `/api/v1/invoices/*`, `/api/v1/void-refund-logs/*` |
 | Inventory | `/api/v1/inventory/*`, `/api/v1/purchases/*` |
 | Operations | `/api/v1/staff/*`, `/api/v1/attendance/*`, `/api/v1/staff/leaves/*`, `/api/v1/expenditures/*` |
 | Recipes and combos | `/api/v1/recipes/*`, `/api/v1/combos/*` |
-| Reports | `/api/v1/reports/*` |
+| Reports and drill-downs | `/api/v1/reports/{report_name}` (21 dimensions + `demand-insights`), `/api/v1/reports/drill-down/{drill_down_name}` (9 bounded ledgers) |
 | Synchronization | `/api/v1/sync/*` |
 | Settings | `/api/v1/settings/*` |
 
@@ -301,16 +305,25 @@ src/
 │   └── seeders.rs
 ├── error.rs
 ├── http/
-│   ├── auth.rs
+│   ├── admin_users.rs
 │   ├── api_keys.rs
+│   ├── auth.rs
+│   ├── cache.rs
 │   ├── customers.rs
 │   ├── financial.rs
 │   ├── inventory.rs
 │   ├── menu.rs
+│   ├── notifications.rs
 │   ├── operations.rs
 │   ├── orders.rs
+│   ├── rate_limit.rs
 │   ├── remaining.rs
+│   ├── reports/
+│   │   ├── analytics.rs
+│   │   ├── drill_down.rs
+│   │   └── forecasting.rs
 │   ├── reports.rs
+│   ├── security_alerts.rs
 │   ├── sync.rs
 │   ├── tables.rs
 │   ├── waitlist.rs
@@ -327,8 +340,10 @@ src/
 - Never return or log API key secrets or refresh tokens.
 - Use HTTPS and a secret manager in deployed environments.
 - Restrict CORS origins instead of relying on the local-development origins.
-- The KDS WebSocket accepts the JWT as `?token=<JWT>` for Flutter compatibility; short-lived tokens and query-string redaction are required.
-- PostgreSQL remains the source of truth for authentication sessions and financial records.
+- Prefer `POST /api/v1/ws/kitchen/ticket` + `?ticket=<ticket>` for the KDS WebSocket; `?token=<JWT>` remains only as a deprecated compatibility fallback.
+- HTTP requests enforce a `512`-permit concurrency cap and `30s` timeout, plus stricter rate limits on `/api/v1/auth/{login,refresh,register}` and heavy `/api/v1/{reports,sync}/*` endpoints.
+- Refresh-token reuse, blacklisted session attempts, and rate-limit spikes trigger Redis-deduplicated `SECURITY_RED_ALERT` logs, `audit_events`, and `security_red_alert` inbox notifications for active `Owner`/`Admin`/`SuperUser` accounts.
+- PostgreSQL remains the source of truth for authentication sessions and financial records (schema v11 adds partial and covering indexes for analytics, drill-downs, and sync).
 
 ## Testing
 

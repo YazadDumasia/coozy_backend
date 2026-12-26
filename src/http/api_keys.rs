@@ -87,12 +87,24 @@ pub fn routes(state: AppState) -> Router<AppState> {
 }
 
 async fn api_key_ping(
+    State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
     Extension(key): Extension<ApiKeyContext>,
 ) -> Result<Response, ApiError> {
     if !key.scopes.contains("integrations:read") {
         return Err(ApiError::forbidden(meta));
     }
+    let cafe_hash_id = sqlx::query_scalar::<_, Uuid>("SELECT hash_id FROM cafes WHERE id = $1")
+        .bind(key.cafe_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let client_hash_id =
+        sqlx::query_scalar::<_, Uuid>("SELECT hash_id FROM api_clients WHERE id = $1")
+            .bind(key.client_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
     Ok(success(
         meta,
         StatusCode::OK,
@@ -100,8 +112,9 @@ async fn api_key_ping(
         serde_json::json!({
             "public_id": key.public_id,
             "environment": key.environment,
-            "client_id": key.client_id,
-            "cafe_id": key.cafe_id
+            "client_hash_id": client_hash_id,
+            "cafe_hash_id": cafe_hash_id,
+            "scopes": key.scopes
         }),
     ))
 }
@@ -550,8 +563,13 @@ fn require_key_permission(auth: &AuthContext, meta: RequestMeta) -> Result<(), A
     }
 }
 
+fn should_emit_api_key_alert(attempts: u64) -> bool {
+    attempts == 10
+}
+
 fn validate_create_request(request: &CreateKeyRequest, meta: RequestMeta) -> Result<(), ApiError> {
     auth::validate_payload(request, meta)?;
+    super::validation::trim_non_empty(meta, "name", &request.name, 120)?;
     if !matches!(
         request.environment.as_str(),
         "development" | "staging" | "production"
@@ -598,6 +616,35 @@ fn validate_create_request(request: &CreateKeyRequest, meta: RequestMeta) -> Res
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod key_hardening_tests {
+    use super::{CreateKeyRequest, should_emit_api_key_alert, validate_create_request};
+    use crate::error::RequestMeta;
+    use uuid::Uuid;
+
+    #[test]
+    fn validate_create_request_rejects_whitespace_name() {
+        let meta = RequestMeta {
+            transaction_id: Uuid::new_v4(),
+        };
+        let req = CreateKeyRequest {
+            name: "   ".to_owned(),
+            environment: "development".to_owned(),
+            scopes: vec!["integrations:read".to_owned()],
+            expires_at: None,
+            rate_limit_per_minute: Some(60),
+        };
+        assert!(validate_create_request(&req, meta).is_err());
+    }
+
+    #[test]
+    fn api_key_fail_threshold_triggers_once_per_window() {
+        assert!(!should_emit_api_key_alert(9));
+        assert!(should_emit_api_key_alert(10));
+        assert!(!should_emit_api_key_alert(11));
+    }
 }
 
 async fn validate_scopes(
@@ -650,7 +697,7 @@ pub(crate) fn parse_api_key(key: &str) -> Option<(Uuid, &str)> {
 }
 
 #[cfg(test)]
-mod tests {
+mod hardening_tests {
     use uuid::Uuid;
 
     use super::{generate_secret, hash_secret, parse_api_key};
