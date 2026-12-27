@@ -1,6 +1,6 @@
 use axum::{
     Json, Router,
-    extract::{Extension, Path, State},
+    extract::{Extension, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     middleware,
     response::Response,
@@ -138,7 +138,11 @@ pub fn routes(state: AppState) -> Router<AppState> {
             "/api/v1/checkout/split-bill/preview",
             post(preview_split_bill),
         )
-        .route("/api/v1/invoices", post(create_invoice))
+        .route("/api/v1/invoices", post(create_invoice).get(list_invoices_feed))
+        .route(
+            "/api/v1/invoices/daily-summaries",
+            axum::routing::get(get_daily_invoice_summaries),
+        )
         .route("/api/v1/invoices/{invoice_id}", get(get_invoice))
         .route_layer(middleware::from_fn_with_state(state, authenticate))
 }
@@ -1035,6 +1039,253 @@ fn require_write_for_financial(auth: &AuthContext, meta: RequestMeta) -> Result<
     } else {
         Err(ApiError::forbidden(meta))
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct InvoiceFeedQuery {
+    limit: Option<i64>,
+    max_day_key: Option<String>,
+    cursor_created_at: Option<DateTime<Utc>>,
+    cursor_id: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct InvoiceFeedItem {
+    id: i64,
+    hash_id: Uuid,
+    invoice_number: String,
+    order_hash_id: Uuid,
+    customer_name: Option<String>,
+    phone_number: Option<String>,
+    payment_method_name: Option<String>,
+    payment_method_details: serde_json::Value,
+    grand_total: Decimal,
+    record_amount_paid: Decimal,
+    due_amount: Decimal,
+    day_key: String,
+    created_at_ms: i64,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+struct InvoiceFeedData {
+    items: Vec<InvoiceFeedItem>,
+    has_more: bool,
+    next_cursor_created_at: Option<DateTime<Utc>>,
+    next_cursor_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DailySummariesQuery {
+    day_keys: String,
+}
+
+#[derive(Debug, Serialize)]
+struct DailyInvoiceSummaryItem {
+    day_key: String,
+    invoice_count: i32,
+    received_total: Decimal,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+struct DailyInvoiceSummariesData {
+    summaries: std::collections::BTreeMap<String, DailyInvoiceSummaryItem>,
+}
+
+async fn list_invoices_feed(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<InvoiceFeedQuery>,
+) -> Result<Response, ApiError> {
+    if !auth.has_permission("invoices:read") && !auth.has_permission("invoices:write") {
+        return Err(ApiError::forbidden(meta));
+    }
+    let limit = query.limit.unwrap_or(20).clamp(1, 100);
+    let fetch_limit = limit + 1;
+    let max_day_end = match query.max_day_key.as_deref() {
+        Some(day_key) if !day_key.trim().is_empty() => {
+            let parsed = chrono::NaiveDate::parse_from_str(day_key.trim(), "%d-%m-%Y")
+                .map_err(|_| ApiError::validation(meta, "Invalid max_day_key; expected DD-MM-YYYY.", "max_day_key"))?;
+            let next_day = parsed
+                .succ_opt()
+                .ok_or_else(|| ApiError::validation(meta, "Invalid max_day_key.", "max_day_key"))?;
+            Some(next_day.and_hms_opt(0, 0, 0).expect("valid midnight").and_utc())
+        }
+        _ => None,
+    };
+
+    let rows = sqlx::query(
+        r#"
+        SELECT i.id, i.hash_id, i.invoice_number, o.hash_id AS order_hash_id,
+               i.customer_name, i.phone_number, i.payment_method_name,
+               i.payment_method_details, i.net_payment_amount AS grand_total,
+               i.record_amount_paid, i.created_at
+        FROM invoices i
+        JOIN orders o ON o.id = i.order_id
+        WHERE i.cafe_id = $1
+          AND i.is_deleted = FALSE
+          AND ($2::timestamptz IS NULL OR i.created_at < $2)
+          AND (
+              $3::timestamptz IS NULL
+              OR i.created_at < $3
+              OR (i.created_at = $3 AND ($4::bigint IS NULL OR i.id < $4))
+          )
+        ORDER BY i.created_at DESC, i.id DESC
+        LIMIT $5
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(max_day_end)
+    .bind(query.cursor_created_at)
+    .bind(query.cursor_id)
+    .bind(fetch_limit)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    let has_more = rows.len() as i64 > limit;
+    let mut items = Vec::with_capacity(limit as usize);
+    for row in rows.into_iter().take(limit as usize) {
+        let grand_total: Decimal = row
+            .try_get("grand_total")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        let record_amount_paid: Decimal = row
+            .try_get("record_amount_paid")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        let created_at: DateTime<Utc> = row
+            .try_get("created_at")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        items.push(InvoiceFeedItem {
+            id: row.try_get("id").map_err(|error| ApiError::internal(meta, error))?,
+            hash_id: row.try_get("hash_id").map_err(|error| ApiError::internal(meta, error))?,
+            invoice_number: row
+                .try_get("invoice_number")
+                .map_err(|error| ApiError::internal(meta, error))?,
+            order_hash_id: row
+                .try_get("order_hash_id")
+                .map_err(|error| ApiError::internal(meta, error))?,
+            customer_name: row
+                .try_get("customer_name")
+                .map_err(|error| ApiError::internal(meta, error))?,
+            phone_number: row
+                .try_get("phone_number")
+                .map_err(|error| ApiError::internal(meta, error))?,
+            payment_method_name: row
+                .try_get("payment_method_name")
+                .map_err(|error| ApiError::internal(meta, error))?,
+            payment_method_details: row
+                .try_get("payment_method_details")
+                .map_err(|error| ApiError::internal(meta, error))?,
+            grand_total,
+            record_amount_paid,
+            due_amount: (grand_total - record_amount_paid).max(Decimal::ZERO),
+            day_key: created_at.format("%d-%m-%Y").to_string(),
+            created_at_ms: created_at.timestamp_millis(),
+            created_at,
+        });
+    }
+
+    let (next_cursor_created_at, next_cursor_id) = if has_more {
+        items
+            .last()
+            .map(|last| (Some(last.created_at), Some(last.id)))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Invoices retrieved successfully.",
+        InvoiceFeedData {
+            items,
+            has_more,
+            next_cursor_created_at,
+            next_cursor_id,
+        },
+    ))
+}
+
+async fn get_daily_invoice_summaries(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<DailySummariesQuery>,
+) -> Result<Response, ApiError> {
+    if !auth.has_permission("invoices:read") && !auth.has_permission("invoices:write") {
+        return Err(ApiError::forbidden(meta));
+    }
+    let day_keys: Vec<String> = query
+        .day_keys
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if day_keys.is_empty() {
+        return Ok(success(
+            meta,
+            StatusCode::OK,
+            "Daily invoice summaries retrieved successfully.",
+            DailyInvoiceSummariesData {
+                summaries: std::collections::BTreeMap::new(),
+            },
+        ));
+    }
+    for day_key in &day_keys {
+        chrono::NaiveDate::parse_from_str(day_key, "%d-%m-%Y").map_err(|_| {
+            ApiError::validation(
+                meta.clone(),
+                "Invalid day_keys; expected comma-separated DD-MM-YYYY.",
+                "day_keys",
+            )
+        })?;
+    }
+
+    let rows = sqlx::query(
+        r#"
+        SELECT day_key, invoice_count, received_total, updated_at
+        FROM daily_invoice_summaries
+        WHERE cafe_id = $1 AND day_key = ANY($2)
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(&day_keys)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    let mut summaries = std::collections::BTreeMap::new();
+    for row in rows {
+        let day_key: String = row
+            .try_get("day_key")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        summaries.insert(
+            day_key.clone(),
+            DailyInvoiceSummaryItem {
+                day_key,
+                invoice_count: row
+                    .try_get("invoice_count")
+                    .map_err(|error| ApiError::internal(meta, error))?,
+                received_total: row
+                    .try_get("received_total")
+                    .map_err(|error| ApiError::internal(meta, error))?,
+                updated_at: row
+                    .try_get("updated_at")
+                    .map_err(|error| ApiError::internal(meta, error))?,
+            },
+        );
+    }
+
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Daily invoice summaries retrieved successfully.",
+        DailyInvoiceSummariesData { summaries },
+    ))
 }
 
 async fn get_invoice(

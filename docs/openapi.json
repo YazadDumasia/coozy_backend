@@ -430,7 +430,26 @@
       "post": {"tags": ["financial"], "summary": "Preview equal or by-item split bill"}
     },
     "/api/v1/invoices": {
+      "get": {
+        "tags": ["financial"],
+        "summary": "List invoices feed (cursor paginated)",
+        "parameters": [
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100}},
+          {"name": "max_day_key", "in": "query", "description": "Inclusive upper bound date in DD-MM-YYYY format", "schema": {"type": "string", "example": "27-12-2026"}},
+          {"name": "cursor_created_at", "in": "query", "schema": {"type": "string", "format": "date-time"}},
+          {"name": "cursor_id", "in": "query", "schema": {"type": "integer"}}
+        ]
+      },
       "post": {"tags": ["financial"], "summary": "Finalize invoice with multi-tender payments"}
+    },
+    "/api/v1/invoices/daily-summaries": {
+      "get": {
+        "tags": ["financial"],
+        "summary": "Get daily invoice summaries",
+        "parameters": [
+          {"name": "day_keys", "in": "query", "required": true, "description": "Comma-separated dates in DD-MM-YYYY format", "schema": {"type": "string", "example": "27-12-2026,26-12-2026"}}
+        ]
+      }
     },
     "/api/v1/invoices/{invoice_id}": {
       "get": {

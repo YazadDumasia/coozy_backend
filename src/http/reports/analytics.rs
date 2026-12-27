@@ -163,7 +163,7 @@ async fn daily_sales(
         r#"
         WITH invoice_days AS (
             SELECT
-                TO_CHAR(DATE(created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS sale_date,
+                TO_CHAR(DATE(created_at AT TIME ZONE 'UTC'), 'DD-MM-YYYY') AS sale_date,
                 COUNT(*)::BIGINT AS total_invoices,
                 COALESCE(SUM(net_payment_amount), 0) AS daily_sales
             FROM invoices
@@ -175,7 +175,7 @@ async fn daily_sales(
         ),
         cogs_days AS (
             SELECT
-                TO_CHAR(DATE(i.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS sale_date,
+                TO_CHAR(DATE(i.created_at AT TIME ZONE 'UTC'), 'DD-MM-YYYY') AS sale_date,
                 COALESCE(SUM(ii.quantity * {COST_EXPR}), 0) AS daily_cost
             FROM invoice_items ii
             INNER JOIN invoices i ON i.id = ii.invoice_id

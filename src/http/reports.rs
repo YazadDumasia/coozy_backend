@@ -70,7 +70,7 @@ impl ReportFormat {
 
 pub(super) fn period_sql(format: ReportFormat, col: &str) -> String {
     match format {
-        ReportFormat::Daily => format!("TO_CHAR(DATE({col} AT TIME ZONE 'UTC'), 'YYYY-MM-DD')"),
+        ReportFormat::Daily => format!("TO_CHAR(DATE({col} AT TIME ZONE 'UTC'), 'DD-MM-YYYY')"),
         ReportFormat::Weekly => {
             format!("TO_CHAR(DATE_TRUNC('week', {col} AT TIME ZONE 'UTC'), 'IYYY-\"W\"IW')")
         }
@@ -119,7 +119,7 @@ pub(super) fn parse_date_bound(
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Ok(dt.with_timezone(&Utc));
     }
-    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%d-%m-%Y") {
         let time = if is_end {
             NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_999).expect("valid end of day")
         } else {
@@ -132,7 +132,7 @@ pub(super) fn parse_date_bound(
     }
     Err(ApiError::validation(
         meta,
-        "Date parameter must be RFC3339 or YYYY-MM-DD.",
+        "Date parameter must be RFC3339 or DD-MM-YYYY.",
         field,
     ))
 }
@@ -787,7 +787,7 @@ async fn fetch_upcoming_reservations(
     let rows = sqlx::query(
         r#"
         SELECT
-            TO_CHAR(DATE(reservation_date_time AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS date_iso,
+            TO_CHAR(DATE(reservation_date_time AT TIME ZONE 'UTC'), 'DD-MM-YYYY') AS date_iso,
             EXTRACT(HOUR FROM reservation_date_time AT TIME ZONE 'UTC')::INT AS hour_of_day,
             COUNT(*)::BIGINT AS reservation_count,
             COALESCE(SUM(COALESCE(number_of_people, 1)), 0)::BIGINT AS total_guests
@@ -885,7 +885,7 @@ mod tests {
 
     #[test]
     fn period_sql_formats_supported_granularities() {
-        assert!(period_sql(ReportFormat::Daily, "created_at").contains("YYYY-MM-DD"));
+        assert!(period_sql(ReportFormat::Daily, "created_at").contains("DD-MM-YYYY"));
         assert!(period_sql(ReportFormat::Weekly, "created_at").contains("DATE_TRUNC('week'"));
         assert!(period_sql(ReportFormat::Monthly, "created_at").contains("YYYY-MM"));
         assert!(period_sql(ReportFormat::Yearly, "created_at").contains("YYYY"));
