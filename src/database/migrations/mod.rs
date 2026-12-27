@@ -11,6 +11,7 @@ mod v009_sync_mutation_receipts;
 mod v010_sync_financial_operations;
 mod v011_analytics_and_sync_indexes;
 mod v012_daily_invoice_summaries;
+mod v013_smart_search_indexes;
 
 pub(crate) use runner::Migration;
 pub use runner::{CURRENT_SCHEMA_VERSION, run_migrations};
@@ -26,6 +27,7 @@ pub(crate) use v009_sync_mutation_receipts::MIGRATION as SYNC_MUTATION_RECEIPTS_
 pub(crate) use v010_sync_financial_operations::MIGRATION as SYNC_FINANCIAL_OPERATIONS_MIGRATION;
 pub(crate) use v011_analytics_and_sync_indexes::MIGRATION as ANALYTICS_AND_SYNC_INDEXES_MIGRATION;
 pub(crate) use v012_daily_invoice_summaries::MIGRATION as DAILY_INVOICE_SUMMARIES_MIGRATION;
+pub(crate) use v013_smart_search_indexes::MIGRATION as SMART_SEARCH_INDEXES_MIGRATION;
 
 pub(crate) const MIGRATIONS: &[Migration] = &[
     MIGRATION,
@@ -40,4 +42,5 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     SYNC_FINANCIAL_OPERATIONS_MIGRATION,
     ANALYTICS_AND_SYNC_INDEXES_MIGRATION,
     DAILY_INVOICE_SUMMARIES_MIGRATION,
+    SMART_SEARCH_INDEXES_MIGRATION,
 ];

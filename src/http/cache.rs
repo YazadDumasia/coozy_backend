@@ -2,39 +2,7 @@ use redis::Client as RedisClient;
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
-use crate::error::{ApiError, RequestMeta};
-
 const CACHE_TTL_SECONDS: u64 = 45;
-
-pub(super) fn normalize_search(
-    search: Option<String>,
-    meta: RequestMeta,
-) -> Result<Option<String>, ApiError> {
-    let Some(search) = search else {
-        return Ok(None);
-    };
-    let search = search.trim();
-    if search.chars().count() > 100 {
-        return Err(ApiError::validation(
-            meta,
-            "search must not exceed 100 characters.",
-            "search",
-        ));
-    }
-    if search.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(search.to_lowercase()))
-    }
-}
-
-pub(super) fn prefix_pattern(search: &str) -> String {
-    let escaped = search
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    format!("{escaped}%")
-}
 
 pub(super) async fn versioned_key(
     redis: &RedisClient,
@@ -150,7 +118,7 @@ pub(super) async fn invalidate(redis: &RedisClient, cafe_id: i64, namespace: &st
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_search, prefix_pattern};
+    use super::super::search::{normalize_search_term, prefix_pattern};
     use crate::error::RequestMeta;
     use uuid::Uuid;
 
@@ -165,9 +133,9 @@ mod tests {
             transaction_id: Uuid::new_v4(),
         };
         assert_eq!(
-            normalize_search(Some("  Latte  ".to_owned()), meta).unwrap(),
+            normalize_search_term(Some("  Latte  ".to_owned()), meta).unwrap(),
             Some("latte".to_owned())
         );
-        assert!(normalize_search(Some("x".repeat(101)), meta).is_err());
+        assert!(normalize_search_term(Some("x".repeat(101)), meta).is_err());
     }
 }

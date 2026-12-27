@@ -857,13 +857,13 @@ mod tests {
     #[test]
     fn parse_date_bound_handles_rfc3339_and_date_only() {
         let meta = test_meta();
-        let start = parse_date_bound("2026-10-01", false, meta, "from").unwrap();
+        let start = parse_date_bound("01-10-2026", false, meta, "from").unwrap();
         assert_eq!(
             start.format("%Y-%m-%d %H:%M:%S").to_string(),
             "2026-10-01 00:00:00"
         );
 
-        let end = parse_date_bound("2026-10-18", true, meta, "to").unwrap();
+        let end = parse_date_bound("18-10-2026", true, meta, "to").unwrap();
         assert_eq!(
             end.format("%Y-%m-%d %H:%M:%S").to_string(),
             "2026-10-18 23:59:59"
@@ -871,13 +871,22 @@ mod tests {
 
         let rfc = parse_date_bound("2026-10-18T14:30:00Z", false, meta, "from").unwrap();
         assert_eq!(rfc.format("%H:%M:%S").to_string(), "14:30:00");
+
+        assert!(parse_date_bound("2026-10-18", false, meta, "from").is_err());
     }
 
     #[test]
     fn resolve_date_range_rejects_inverted_bounds() {
+        let valid = ReportQuery {
+            from: Some("10-10-2026".to_string()),
+            to: Some("20-10-2026".to_string()),
+            ..Default::default()
+        };
+        assert!(resolve_date_range(&valid, test_meta(), 30).is_ok());
+
         let query = ReportQuery {
-            from: Some("2026-10-20".to_string()),
-            to: Some("2026-10-10".to_string()),
+            from: Some("20-10-2026".to_string()),
+            to: Some("10-10-2026".to_string()),
             ..Default::default()
         };
         assert!(resolve_date_range(&query, test_meta(), 30).is_err());

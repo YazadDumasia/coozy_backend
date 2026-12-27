@@ -16,7 +16,9 @@ use validator::Validate;
 use super::{
     AppState,
     auth::{AuthContext, authenticate, insert_audit_event, validate_payload},
-    cache, success,
+    cache,
+    search::{self, SearchMode, SearchQueryPlan},
+    success,
 };
 use crate::error::{ApiError, RequestMeta};
 
@@ -120,8 +122,45 @@ struct MenuItemData {
 }
 
 #[derive(Debug, serde::Deserialize)]
-struct MenuSearchQuery {
+struct MenuCategoryQuery {
     search: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct MenuItemsQuery {
+    search: Option<String>,
+    category_id: Option<String>,
+    category_hash_id: Option<Uuid>,
+    is_available: Option<bool>,
+    page: Option<i64>,
+    limit: Option<i64>,
+}
+
+fn parse_category_filter(
+    category_hash_id: Option<Uuid>,
+    category_id: Option<&str>,
+    meta: RequestMeta,
+) -> Result<(Option<Uuid>, Option<i64>), ApiError> {
+    if category_hash_id.is_some() {
+        return Ok((category_hash_id, None));
+    }
+    let Some(raw) = category_id.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok((None, None));
+    };
+    if let Ok(uuid) = Uuid::parse_str(raw) {
+        return Ok((Some(uuid), None));
+    }
+    if let Ok(id) = raw.parse::<i64>()
+        && id > 0
+    {
+        return Ok((None, Some(id)));
+    }
+    Err(ApiError::validation(
+        meta,
+        "category_id must be a valid UUID or positive integer.",
+        "category_id",
+    ))
 }
 
 pub fn routes(state: AppState) -> Router<AppState> {
@@ -179,11 +218,20 @@ async fn list_categories(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
-    Query(query): Query<MenuSearchQuery>,
+    Query(query): Query<MenuCategoryQuery>,
 ) -> Result<Response, ApiError> {
     require_read(&auth, meta)?;
-    let search = cache::normalize_search(query.search, meta)?;
-    let cache_filter = format!("categories:{}", search.as_deref().unwrap_or_default());
+    let plan = SearchQueryPlan::build_with_config(query.search, &state.search, meta)?;
+    let limit = search::parse_limit(
+        query.limit,
+        state.search.max_limit,
+        state.search.max_limit,
+        meta,
+    )?;
+    let cache_filter = format!(
+        "categories:mode={:?}:q={}:limit={limit}",
+        plan.mode, plan.raw_normalized
+    );
     let cache_key = cache::versioned_key(&state.redis, auth.cafe_id, "menu", &cache_filter).await;
     if let Some(key) = &cache_key
         && let Some(categories) = cache::get::<Vec<CategoryData>>(&state.redis, key).await
@@ -195,32 +243,72 @@ async fn list_categories(
             categories,
         ));
     }
-    let rows = if let Some(search) = search.as_deref() {
-        let pattern = cache::prefix_pattern(search);
-        sqlx::query(
-            r#"
-            SELECT hash_id, name, is_active, position, created_at, updated_at
-            FROM menu_categories
-            WHERE cafe_id = $1 AND lower(name) LIKE $2 ESCAPE E'\\'
-            ORDER BY position ASC, name ASC
-            "#,
-        )
-        .bind(auth.cafe_id)
-        .bind(pattern)
-        .fetch_all(&state.pool)
-        .await
-    } else {
-        sqlx::query(
-            r#"
-            SELECT hash_id, name, is_active, position, created_at, updated_at
-            FROM menu_categories
-            WHERE cafe_id = $1
-            ORDER BY position ASC, name ASC
-            "#,
-        )
-        .bind(auth.cafe_id)
-        .fetch_all(&state.pool)
-        .await
+    let rows = match plan.mode {
+        SearchMode::Empty => {
+            sqlx::query(
+                r#"
+                SELECT hash_id, name, is_active, position, created_at, updated_at
+                FROM menu_categories
+                WHERE cafe_id = $1
+                ORDER BY position ASC, name ASC
+                LIMIT $2
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await
+        }
+        SearchMode::PrefixOnly => {
+            sqlx::query(
+                r#"
+                SELECT hash_id, name, is_active, position, created_at, updated_at
+                FROM menu_categories
+                WHERE cafe_id = $1 AND lower(name) LIKE $2 ESCAPE E'\\'
+                ORDER BY (lower(name) = $3) DESC, position ASC, name ASC
+                LIMIT $4
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(&plan.prefix_pattern)
+            .bind(&plan.raw_normalized)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await
+        }
+        SearchMode::Full => {
+            let fuzzy = plan.fuzzy_term.as_deref().unwrap_or(&plan.raw_normalized);
+            sqlx::query(
+                r#"
+                SELECT hash_id, name, is_active, position, created_at, updated_at
+                FROM menu_categories
+                WHERE cafe_id = $1
+                  AND (
+                      lower(name) LIKE $2 ESCAPE E'\\'
+                      OR lower(name) % $3
+                      OR $3 <% lower(name)
+                  )
+                ORDER BY
+                    CASE
+                        WHEN lower(name) = $3 THEN 4
+                        WHEN lower(name) LIKE $4 ESCAPE E'\\' THEN 3
+                        WHEN lower(name) LIKE $2 ESCAPE E'\\' THEN 2
+                        ELSE 1
+                    END DESC,
+                    GREATEST(similarity(lower(name), $3), word_similarity($3, lower(name))) DESC,
+                    position ASC,
+                    name ASC
+                LIMIT $5
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(&plan.contains_pattern)
+            .bind(fuzzy)
+            .bind(&plan.prefix_pattern)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await
+        }
     }
     .map_err(|error| ApiError::internal(meta, error))?;
     let categories = rows
@@ -582,11 +670,24 @@ async fn list_items(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
-    Query(query): Query<MenuSearchQuery>,
+    Query(query): Query<MenuItemsQuery>,
 ) -> Result<Response, ApiError> {
     require_read(&auth, meta)?;
-    let search = cache::normalize_search(query.search, meta)?;
-    let cache_filter = format!("items:{}", search.as_deref().unwrap_or_default());
+    let plan = SearchQueryPlan::build_with_config(query.search, &state.search, meta)?;
+    let (cat_hash_id, cat_id) =
+        parse_category_filter(query.category_hash_id, query.category_id.as_deref(), meta)?;
+    let page = search::parse_page(query.page, meta)?;
+    let default_limit = if query.page.is_some() {
+        state.search.default_limit
+    } else {
+        state.search.max_limit
+    };
+    let limit = search::parse_limit(query.limit, default_limit, state.search.max_limit, meta)?;
+    let offset = (page - 1) * limit;
+    let cache_filter = format!(
+        "items:mode={:?}:q={}:cat_uuid={:?}:cat_id={:?}:avail={:?}:page={page}:limit={limit}",
+        plan.mode, plan.raw_normalized, cat_hash_id, cat_id, query.is_available
+    );
     let cache_key = cache::versioned_key(&state.redis, auth.cafe_id, "menu", &cache_filter).await;
     if let Some(key) = &cache_key
         && let Some(items) = cache::get::<Vec<MenuItemData>>(&state.redis, key).await
@@ -598,44 +699,123 @@ async fn list_items(
             items,
         ));
     }
-    let rows = if let Some(search) = search.as_deref() {
-        let pattern = cache::prefix_pattern(search);
-        sqlx::query(
-            r#"
-            SELECT i.hash_id, i.name, i.description, i.food_type, i.duration,
-                   c.hash_id AS category_hash_id, s.hash_id AS subcategory_hash_id,
-                   i.is_today_available, i.cost_price, i.selling_price,
-                   i.stock_quantity, i.quantity, i.purchase_unit,
-                   i.sort_order_index, i.created_at, i.updated_at
-            FROM menu_items i
-            LEFT JOIN menu_categories c ON c.id = i.category_id
-            LEFT JOIN menu_subcategories s ON s.id = i.subcategory_id
-            WHERE i.cafe_id = $1 AND lower(i.name) LIKE $2 ESCAPE E'\\'
-            ORDER BY i.sort_order_index ASC, i.name ASC
-            "#,
-        )
-        .bind(auth.cafe_id)
-        .bind(pattern)
-        .fetch_all(&state.pool)
-        .await
-    } else {
-        sqlx::query(
-            r#"
-            SELECT i.hash_id, i.name, i.description, i.food_type, i.duration,
-                   c.hash_id AS category_hash_id, s.hash_id AS subcategory_hash_id,
-                   i.is_today_available, i.cost_price, i.selling_price,
-                   i.stock_quantity, i.quantity, i.purchase_unit,
-                   i.sort_order_index, i.created_at, i.updated_at
-            FROM menu_items i
-            LEFT JOIN menu_categories c ON c.id = i.category_id
-            LEFT JOIN menu_subcategories s ON s.id = i.subcategory_id
-            WHERE i.cafe_id = $1
-            ORDER BY i.sort_order_index ASC, i.name ASC
-            "#,
-        )
-        .bind(auth.cafe_id)
-        .fetch_all(&state.pool)
-        .await
+    let rows = match plan.mode {
+        SearchMode::Empty => {
+            sqlx::query(
+                r#"
+                SELECT i.hash_id, i.name, i.description, i.food_type, i.duration,
+                       c.hash_id AS category_hash_id, s.hash_id AS subcategory_hash_id,
+                       i.is_today_available, i.cost_price, i.selling_price,
+                       i.stock_quantity, i.quantity, i.purchase_unit,
+                       i.sort_order_index, i.created_at, i.updated_at
+                FROM menu_items i
+                LEFT JOIN menu_categories c ON c.id = i.category_id
+                LEFT JOIN menu_subcategories s ON s.id = i.subcategory_id
+                WHERE i.cafe_id = $1
+                  AND ($2::uuid IS NULL OR c.hash_id = $2)
+                  AND ($3::bigint IS NULL OR i.category_id = $3)
+                  AND ($4::boolean IS NULL OR i.is_today_available = $4)
+                ORDER BY i.sort_order_index ASC, i.name ASC
+                LIMIT $5 OFFSET $6
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(cat_hash_id)
+            .bind(cat_id)
+            .bind(query.is_available)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.pool)
+            .await
+        }
+        SearchMode::PrefixOnly => {
+            sqlx::query(
+                r#"
+                SELECT i.hash_id, i.name, i.description, i.food_type, i.duration,
+                       c.hash_id AS category_hash_id, s.hash_id AS subcategory_hash_id,
+                       i.is_today_available, i.cost_price, i.selling_price,
+                       i.stock_quantity, i.quantity, i.purchase_unit,
+                       i.sort_order_index, i.created_at, i.updated_at
+                FROM menu_items i
+                LEFT JOIN menu_categories c ON c.id = i.category_id
+                LEFT JOIN menu_subcategories s ON s.id = i.subcategory_id
+                WHERE i.cafe_id = $1
+                  AND ($2::uuid IS NULL OR c.hash_id = $2)
+                  AND ($3::bigint IS NULL OR i.category_id = $3)
+                  AND ($4::boolean IS NULL OR i.is_today_available = $4)
+                  AND lower(i.name) LIKE $5 ESCAPE E'\\'
+                ORDER BY (lower(i.name) = $6) DESC, i.sort_order_index ASC, i.name ASC
+                LIMIT $7 OFFSET $8
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(cat_hash_id)
+            .bind(cat_id)
+            .bind(query.is_available)
+            .bind(&plan.prefix_pattern)
+            .bind(&plan.raw_normalized)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.pool)
+            .await
+        }
+        SearchMode::Full => {
+            let fuzzy = plan.fuzzy_term.as_deref().unwrap_or(&plan.raw_normalized);
+            sqlx::query(
+                r#"
+                SELECT i.hash_id, i.name, i.description, i.food_type, i.duration,
+                       c.hash_id AS category_hash_id, s.hash_id AS subcategory_hash_id,
+                       i.is_today_available, i.cost_price, i.selling_price,
+                       i.stock_quantity, i.quantity, i.purchase_unit,
+                       i.sort_order_index, i.created_at, i.updated_at
+                FROM menu_items i
+                LEFT JOIN menu_categories c ON c.id = i.category_id
+                LEFT JOIN menu_subcategories s ON s.id = i.subcategory_id
+                WHERE i.cafe_id = $1
+                  AND ($2::uuid IS NULL OR c.hash_id = $2)
+                  AND ($3::bigint IS NULL OR i.category_id = $3)
+                  AND ($4::boolean IS NULL OR i.is_today_available = $4)
+                  AND (
+                      lower(i.name) LIKE $5 ESCAPE E'\\'
+                      OR (
+                          $6 <> ''
+                          AND to_tsvector('simple', COALESCE(i.name, '') || ' ' || COALESCE(i.description, ''))
+                              @@ to_tsquery('simple', $6)
+                      )
+                      OR lower(i.name) % $7
+                      OR $7 <% lower(i.name)
+                  )
+                ORDER BY
+                    CASE
+                        WHEN lower(i.name) = $7 THEN 5
+                        WHEN lower(i.name) LIKE $8 ESCAPE E'\\' THEN 4
+                        WHEN lower(i.name) LIKE $5 ESCAPE E'\\' THEN 3
+                        WHEN (
+                            $6 <> ''
+                            AND to_tsvector('simple', COALESCE(i.name, '') || ' ' || COALESCE(i.description, ''))
+                                @@ to_tsquery('simple', $6)
+                        ) THEN 2
+                        ELSE 1
+                    END DESC,
+                    GREATEST(similarity(lower(i.name), $7), word_similarity($7, lower(i.name))) DESC,
+                    i.sort_order_index ASC,
+                    i.name ASC
+                LIMIT $9 OFFSET $10
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(cat_hash_id)
+            .bind(cat_id)
+            .bind(query.is_available)
+            .bind(&plan.contains_pattern)
+            .bind(&plan.tsquery)
+            .bind(fuzzy)
+            .bind(&plan.prefix_pattern)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.pool)
+            .await
+        }
     }
     .map_err(|error| ApiError::internal(meta, error))?;
     let items = rows
@@ -1138,5 +1318,104 @@ fn map_menu_write_error(meta: RequestMeta, error: sqlx::Error) -> ApiError {
         ApiError::conflict(meta)
     } else {
         ApiError::internal(meta, error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{Extension, body::Body, http::Request, routing::get};
+    use sqlx::postgres::PgPoolOptions;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    use super::{list_categories, list_items, parse_category_filter};
+    use crate::{
+        config::RateLimitConfig,
+        error::RequestMeta,
+        http::{AppState, auth::AuthContext},
+        security::TokenService,
+    };
+
+    fn meta() -> RequestMeta {
+        RequestMeta {
+            transaction_id: Uuid::new_v4(),
+        }
+    }
+
+    fn test_state() -> AppState {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/coozy")
+            .expect("valid lazy URL");
+        let redis = redis::Client::open("redis://127.0.0.1/").expect("valid redis URL");
+        let tokens = TokenService::new(
+            b"development-only-test-secret-at-least-32-bytes",
+            "coozy-test",
+            "coozy-client-test",
+            900,
+        )
+        .expect("valid key");
+        AppState::new(pool, redis, tokens, RateLimitConfig::default(), Vec::new())
+    }
+
+    #[test]
+    fn category_filter_accepts_uuid_or_positive_int_and_rejects_invalid() {
+        let id = Uuid::new_v4();
+        assert_eq!(
+            parse_category_filter(Some(id), None, meta()).unwrap(),
+            (Some(id), None)
+        );
+        assert_eq!(
+            parse_category_filter(None, Some(&id.to_string()), meta()).unwrap(),
+            (Some(id), None)
+        );
+        assert_eq!(
+            parse_category_filter(None, Some("42"), meta()).unwrap(),
+            (None, Some(42))
+        );
+        assert!(parse_category_filter(None, Some("0"), meta()).is_err());
+        assert!(parse_category_filter(None, Some("not-an-id"), meta()).is_err());
+    }
+
+    #[tokio::test]
+    async fn list_menu_endpoints_reject_invalid_pagination_bounds() {
+        let app = axum::Router::new()
+            .route("/api/v1/menu/categories", get(list_categories))
+            .route("/api/v1/menu/items", get(list_items))
+            .with_state(test_state())
+            .layer(Extension(AuthContext::for_test(
+                1,
+                &["owner"],
+                &["menu:read"],
+            )))
+            .layer(Extension(meta()));
+
+        let cat_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/menu/categories?limit=501")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            cat_res.status(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        let item_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/menu/items?page=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            item_res.status(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
     }
 }

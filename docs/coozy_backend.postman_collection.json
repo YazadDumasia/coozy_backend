@@ -146,6 +146,7 @@
         { "name": "List Tables", "request": { "method": "GET", "url": "{{base_url}}/api/v1/tables?active=true" } },
         { "name": "List Menu Categories", "request": { "method": "GET", "url": "{{base_url}}/api/v1/menu/categories" } },
         { "name": "List Menu Items", "request": { "method": "GET", "url": "{{base_url}}/api/v1/menu/items?page=1&limit=50" } },
+        { "name": "Search Suggestions (Typeahead)", "request": { "method": "GET", "url": "{{base_url}}/api/v1/search/suggestions?q=lat&scope=all&limit=10" } },
         { "name": "Sold-Out Board", "request": { "method": "GET", "url": "{{base_url}}/api/v1/sold-out-board?status=all" } },
         { "name": "Reset All Sold-Out Items", "request": { "method": "POST", "url": "{{base_url}}/api/v1/sold-out-board/reset-all" } }
       ]
@@ -180,6 +181,18 @@
             "url": "{{base_url}}/api/v1/checkout/calculate"
           }
         },
+        {
+          "name": "Split Bill Preview",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"order_hash_id\": \"00000000-0000-0000-0000-000000000000\",\n  \"split_count\": 2\n}" },
+            "url": "{{base_url}}/api/v1/checkout/split-bill/preview"
+          }
+        },
+        { "name": "List Invoices Feed", "request": { "method": "GET", "url": "{{base_url}}/api/v1/invoices?limit=20&max_day_key=27-12-2026" } },
+        { "name": "Get Daily Invoice Summaries", "request": { "method": "GET", "url": "{{base_url}}/api/v1/invoices/daily-summaries?day_keys=27-12-2026,26-12-2026" } },
+        { "name": "Get Invoice Details", "request": { "method": "GET", "url": "{{base_url}}/api/v1/invoices/{{invoice_id}}" } },
         { "name": "List Void/Refund Logs", "request": { "method": "GET", "url": "{{base_url}}/api/v1/void-refund-logs?limit=50&offset=0" } }
       ]
     },

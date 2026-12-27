@@ -15,7 +15,9 @@ use validator::Validate;
 use super::{
     AppState,
     auth::{AuthContext, authenticate, insert_audit_event, validate_payload},
-    cache, success,
+    cache,
+    search::{self, SearchMode, SearchQueryPlan},
+    success,
 };
 use crate::error::{ApiError, RequestMeta};
 
@@ -76,6 +78,7 @@ struct CustomerData {
 #[derive(Debug, Deserialize)]
 struct CustomerSearchQuery {
     search: Option<String>,
+    limit: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -147,8 +150,17 @@ async fn list_customers(
     Query(query): Query<CustomerSearchQuery>,
 ) -> Result<Response, ApiError> {
     require_read(&auth, "customers", meta)?;
-    let search = cache::normalize_search(query.search, meta)?;
-    let cache_filter = format!("customers:{}", search.as_deref().unwrap_or_default());
+    let plan = SearchQueryPlan::build_with_config(query.search, &state.search, meta)?;
+    let limit = search::parse_limit(
+        query.limit,
+        state.search.max_limit,
+        state.search.max_limit,
+        meta,
+    )?;
+    let cache_filter = format!(
+        "customers:mode={:?}:q={}:limit={limit}",
+        plan.mode, plan.raw_normalized
+    );
     let cache_key =
         cache::versioned_key(&state.redis, auth.cafe_id, "customers", &cache_filter).await;
     if let Some(key) = &cache_key
@@ -161,37 +173,85 @@ async fn list_customers(
             customers,
         ));
     }
-    let rows = if let Some(search) = search.as_deref() {
-        let pattern = cache::prefix_pattern(search);
-        sqlx::query(
-            r#"
-            SELECT hash_id, name, phone_number, iso_code, email, created_at, updated_at
-            FROM customers
-            WHERE cafe_id = $1
-              AND (lower(name) LIKE $2 ESCAPE E'\\'
-                   OR phone_number LIKE $2 ESCAPE E'\\'
-                   OR lower(email) LIKE $2 ESCAPE E'\\')
-            ORDER BY updated_at DESC
-            LIMIT 500
-            "#,
-        )
-        .bind(auth.cafe_id)
-        .bind(pattern)
-        .fetch_all(&state.pool)
-        .await
-    } else {
-        sqlx::query(
-            r#"
-            SELECT hash_id, name, phone_number, iso_code, email, created_at, updated_at
-            FROM customers
-            WHERE cafe_id = $1
-            ORDER BY updated_at DESC
-            LIMIT 500
-            "#,
-        )
-        .bind(auth.cafe_id)
-        .fetch_all(&state.pool)
-        .await
+    let rows = match plan.mode {
+        SearchMode::Empty => {
+            sqlx::query(
+                r#"
+                SELECT hash_id, name, phone_number, iso_code, email, created_at, updated_at
+                FROM customers
+                WHERE cafe_id = $1
+                ORDER BY updated_at DESC
+                LIMIT $2
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await
+        }
+        SearchMode::PrefixOnly => {
+            sqlx::query(
+                r#"
+                SELECT hash_id, name, phone_number, iso_code, email, created_at, updated_at
+                FROM customers
+                WHERE cafe_id = $1
+                  AND (lower(name) LIKE $2 ESCAPE E'\\'
+                       OR phone_number LIKE $2 ESCAPE E'\\'
+                       OR lower(email) LIKE $2 ESCAPE E'\\')
+                ORDER BY updated_at DESC
+                LIMIT $3
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(&plan.prefix_pattern)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await
+        }
+        SearchMode::Full => {
+            let fuzzy = plan.fuzzy_term.as_deref().unwrap_or(&plan.raw_normalized);
+            sqlx::query(
+                r#"
+                SELECT hash_id, name, phone_number, iso_code, email, created_at, updated_at
+                FROM customers
+                WHERE cafe_id = $1
+                  AND (
+                      lower(name) LIKE $2 ESCAPE E'\\'
+                      OR phone_number LIKE $2 ESCAPE E'\\'
+                      OR lower(email) LIKE $2 ESCAPE E'\\'
+                      OR (name IS NOT NULL AND (lower(name) % $3 OR $3 <% lower(name)))
+                      OR (email IS NOT NULL AND (lower(email) % $3 OR $3 <% lower(email)))
+                      OR phone_number % $3
+                  )
+                ORDER BY
+                    CASE
+                        WHEN lower(name) = $3 OR phone_number = $3 OR lower(email) = $3 THEN 4
+                        WHEN lower(name) LIKE $4 ESCAPE E'\\'
+                             OR phone_number LIKE $4 ESCAPE E'\\'
+                             OR lower(email) LIKE $4 ESCAPE E'\\' THEN 3
+                        WHEN lower(name) LIKE $2 ESCAPE E'\\'
+                             OR phone_number LIKE $2 ESCAPE E'\\'
+                             OR lower(email) LIKE $2 ESCAPE E'\\' THEN 2
+                        ELSE 1
+                    END DESC,
+                    GREATEST(
+                        COALESCE(similarity(lower(name), $3)::float8, 0.0::float8),
+                        COALESCE(word_similarity($3, lower(name))::float8, 0.0::float8),
+                        similarity(phone_number, $3)::float8,
+                        COALESCE(similarity(lower(email), $3)::float8, 0.0::float8)
+                    ) DESC,
+                    updated_at DESC
+                LIMIT $5
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(&plan.contains_pattern)
+            .bind(fuzzy)
+            .bind(&plan.prefix_pattern)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await
+        }
     }
     .map_err(|error| ApiError::internal(meta, error))?;
     let customers = rows
@@ -609,7 +669,18 @@ fn default_iso_code() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::ReservationRequest;
+    use axum::{Extension, body::Body, http::Request, routing::get};
+    use sqlx::postgres::PgPoolOptions;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    use super::{ReservationRequest, list_customers};
+    use crate::{
+        config::RateLimitConfig,
+        error::RequestMeta,
+        http::{AppState, auth::AuthContext},
+        security::TokenService,
+    };
 
     #[test]
     fn reservation_timestamp_accepts_offsets_and_normalizes_to_utc() {
@@ -625,5 +696,46 @@ mod tests {
                 .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             "2026-12-21T15:45:00Z"
         );
+    }
+
+    #[tokio::test]
+    async fn list_customers_rejects_invalid_limit_and_overlong_search() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/coozy")
+            .expect("valid lazy URL");
+        let redis = redis::Client::open("redis://127.0.0.1/").expect("valid redis URL");
+        let tokens = TokenService::new(
+            b"development-only-test-secret-at-least-32-bytes",
+            "coozy-test",
+            "coozy-client-test",
+            900,
+        )
+        .expect("valid key");
+        let state = AppState::new(pool, redis, tokens, RateLimitConfig::default(), Vec::new());
+
+        let app = axum::Router::new()
+            .route("/api/v1/customers", get(list_customers))
+            .with_state(state)
+            .layer(Extension(AuthContext::for_test(
+                1,
+                &["owner"],
+                &["customers:read"],
+            )))
+            .layer(Extension(RequestMeta {
+                transaction_id: Uuid::new_v4(),
+            }));
+
+        for uri in [
+            "/api/v1/customers?limit=0",
+            "/api/v1/customers?limit=501",
+            &format!("/api/v1/customers?search={}", "a".repeat(101)),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        }
     }
 }

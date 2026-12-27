@@ -11,6 +11,8 @@ pub struct AppConfig {
     pub redis: RedisConfig,
     pub auth: AuthConfig,
     pub rate_limit: RateLimitConfig,
+    #[serde(default)]
+    pub search: SearchConfig,
 }
 
 #[derive(Clone, Deserialize)]
@@ -71,6 +73,32 @@ impl Default for RateLimitConfig {
             per_ip_per_minute: 600,
             per_user_per_minute: 300,
             login_per_minute: 10,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
+pub struct SearchConfig {
+    pub backend: String,
+    pub default_limit: i64,
+    pub max_limit: i64,
+    pub suggestion_limit: i64,
+    pub max_suggestion_limit: i64,
+    pub fuzzy_min_chars: usize,
+    pub max_query_tokens: usize,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            backend: "postgresql".to_owned(),
+            default_limit: 100,
+            max_limit: 500,
+            suggestion_limit: 10,
+            max_suggestion_limit: 25,
+            fuzzy_min_chars: 3,
+            max_query_tokens: 8,
         }
     }
 }
@@ -238,6 +266,42 @@ impl AppConfig {
                     .to_owned(),
             ));
         }
+        if !matches!(
+            self.search.backend.trim().to_ascii_lowercase().as_str(),
+            "postgresql"
+        ) {
+            return Err(ConfigError::Invalid(
+                "search.backend must be 'postgresql'".to_owned(),
+            ));
+        }
+        if self.search.max_limit < 1
+            || self.search.max_limit > 1_000
+            || self.search.default_limit < 1
+            || self.search.default_limit > self.search.max_limit
+        {
+            return Err(ConfigError::Invalid(
+                "search default_limit and max_limit must be between 1 and 1000 with default_limit <= max_limit"
+                    .to_owned(),
+            ));
+        }
+        if self.search.max_suggestion_limit < 1
+            || self.search.max_suggestion_limit > 100
+            || self.search.suggestion_limit < 1
+            || self.search.suggestion_limit > self.search.max_suggestion_limit
+        {
+            return Err(ConfigError::Invalid(
+                "search suggestion limits must be between 1 and 100 with suggestion_limit <= max_suggestion_limit"
+                    .to_owned(),
+            ));
+        }
+        if !(2..=10).contains(&self.search.fuzzy_min_chars)
+            || !(1..=20).contains(&self.search.max_query_tokens)
+        {
+            return Err(ConfigError::Invalid(
+                "search.fuzzy_min_chars must be 2..=10 and search.max_query_tokens must be 1..=20"
+                    .to_owned(),
+            ));
+        }
         Ok(())
     }
 }
@@ -260,6 +324,13 @@ mod tests {
         assert_eq!(settings.database.max_connections, 20);
         assert_eq!(settings.database.statement_timeout_ms, 30_000);
         assert_eq!(settings.rate_limit.per_ip_per_minute, 600);
+        assert_eq!(settings.search.backend, "postgresql");
+        assert_eq!(settings.search.default_limit, 100);
+        assert_eq!(settings.search.max_limit, 500);
+        assert_eq!(settings.search.suggestion_limit, 10);
+        assert_eq!(settings.search.max_suggestion_limit, 25);
+        assert_eq!(settings.search.fuzzy_min_chars, 3);
+        assert_eq!(settings.search.max_query_tokens, 8);
         assert!(settings.server.trusted_proxy_ips.is_empty());
 
         settings.database.url = "postgres://localhost/coozy".to_owned();
@@ -307,6 +378,34 @@ mod tests {
         settings.server.cors_allowed_origins = vec!["http://localhost:8081".to_owned()];
 
         settings.server.worker_threads = 0;
+        assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_invalid_search_config() {
+        let mut settings = AppConfig::load_with_profile(Some("low-resource"))
+            .expect("low-resource profile should load");
+        settings.database.url = "postgres://localhost/coozy".to_owned();
+        settings.auth.jwt_secret = "a-secure-test-secret-with-at-least-32-bytes".to_owned();
+        assert!(settings.validate().is_ok());
+
+        settings.search.backend = "unsupported".to_owned();
+        assert!(settings.validate().is_err());
+        settings.search.backend = "postgresql".to_owned();
+
+        settings.search.max_limit = 0;
+        assert!(settings.validate().is_err());
+        settings.search.max_limit = 500;
+
+        settings.search.default_limit = 501;
+        assert!(settings.validate().is_err());
+        settings.search.default_limit = 100;
+
+        settings.search.suggestion_limit = 26;
+        assert!(settings.validate().is_err());
+        settings.search.suggestion_limit = 10;
+
+        settings.search.fuzzy_min_chars = 1;
         assert!(settings.validate().is_err());
     }
 }

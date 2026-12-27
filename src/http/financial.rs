@@ -138,7 +138,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
             "/api/v1/checkout/split-bill/preview",
             post(preview_split_bill),
         )
-        .route("/api/v1/invoices", post(create_invoice).get(list_invoices_feed))
+        .route(
+            "/api/v1/invoices",
+            post(create_invoice).get(list_invoices_feed),
+        )
         .route(
             "/api/v1/invoices/daily-summaries",
             axum::routing::get(get_daily_invoice_summaries),
@@ -1030,6 +1033,7 @@ async fn void_or_refund_offline_invoice(
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    super::cache::invalidate(&state.redis, auth.cafe_id, "void_refund_logs").await;
     Ok(mutation.hash_id)
 }
 
@@ -1106,12 +1110,23 @@ async fn list_invoices_feed(
     let fetch_limit = limit + 1;
     let max_day_end = match query.max_day_key.as_deref() {
         Some(day_key) if !day_key.trim().is_empty() => {
-            let parsed = chrono::NaiveDate::parse_from_str(day_key.trim(), "%d-%m-%Y")
-                .map_err(|_| ApiError::validation(meta, "Invalid max_day_key; expected DD-MM-YYYY.", "max_day_key"))?;
+            let parsed =
+                chrono::NaiveDate::parse_from_str(day_key.trim(), "%d-%m-%Y").map_err(|_| {
+                    ApiError::validation(
+                        meta,
+                        "Invalid max_day_key; expected DD-MM-YYYY.",
+                        "max_day_key",
+                    )
+                })?;
             let next_day = parsed
                 .succ_opt()
                 .ok_or_else(|| ApiError::validation(meta, "Invalid max_day_key.", "max_day_key"))?;
-            Some(next_day.and_hms_opt(0, 0, 0).expect("valid midnight").and_utc())
+            Some(
+                next_day
+                    .and_hms_opt(0, 0, 0)
+                    .expect("valid midnight")
+                    .and_utc(),
+            )
         }
         _ => None,
     };
@@ -1158,8 +1173,12 @@ async fn list_invoices_feed(
             .try_get("created_at")
             .map_err(|error| ApiError::internal(meta, error))?;
         items.push(InvoiceFeedItem {
-            id: row.try_get("id").map_err(|error| ApiError::internal(meta, error))?,
-            hash_id: row.try_get("hash_id").map_err(|error| ApiError::internal(meta, error))?,
+            id: row
+                .try_get("id")
+                .map_err(|error| ApiError::internal(meta, error))?,
+            hash_id: row
+                .try_get("hash_id")
+                .map_err(|error| ApiError::internal(meta, error))?,
             invoice_number: row
                 .try_get("invoice_number")
                 .map_err(|error| ApiError::internal(meta, error))?,
@@ -1238,7 +1257,7 @@ async fn get_daily_invoice_summaries(
     for day_key in &day_keys {
         chrono::NaiveDate::parse_from_str(day_key, "%d-%m-%Y").map_err(|_| {
             ApiError::validation(
-                meta.clone(),
+                meta,
                 "Invalid day_keys; expected comma-separated DD-MM-YYYY.",
                 "day_keys",
             )

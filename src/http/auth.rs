@@ -633,6 +633,7 @@ pub(super) async fn register(
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    super::cache::invalidate(&state.redis, auth.cafe_id, "users").await;
 
     let data = RegisteredUserData {
         hash_id: row

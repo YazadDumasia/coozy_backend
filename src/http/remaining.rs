@@ -1,6 +1,6 @@
 use axum::{
     Json, Router,
-    extract::{Extension, Path, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     middleware,
     response::Response,
@@ -16,9 +16,15 @@ use validator::Validate;
 use super::{
     AppState,
     auth::{AuthContext, authenticate, insert_audit_event, validate_payload},
+    cache,
+    reports::parse_date_bound,
+    search::{self, SearchMode, SearchQueryPlan},
     success,
 };
-use crate::error::{ApiError, RequestMeta};
+use crate::{
+    config::SearchConfig,
+    error::{ApiError, RequestMeta},
+};
 
 #[derive(Debug, Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
@@ -411,46 +417,248 @@ async fn create_purchase(
     ))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct VoidRefundListQuery {
+    event_type: Option<String>,
+    search: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+struct VoidRefundFilters {
+    event_type: Option<String>,
+    plan: SearchQueryPlan,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    limit: i64,
+    offset: i64,
+}
+
+fn parse_void_refund_filters(
+    query: VoidRefundListQuery,
+    config: &SearchConfig,
+    meta: RequestMeta,
+) -> Result<VoidRefundFilters, ApiError> {
+    let event_type = match query
+        .event_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value)
+            if matches!(
+                value,
+                "item_void" | "order_cancel" | "invoice_void" | "refund" | "invoice_edit"
+            ) =>
+        {
+            Some(value.to_owned())
+        }
+        Some(_) => {
+            return Err(ApiError::validation(
+                meta,
+                "event_type is not supported.",
+                "event_type",
+            ));
+        }
+        None => None,
+    };
+    let from = match query.from.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => Some(parse_date_bound(raw, false, meta, "from")?),
+        None => None,
+    };
+    let to = match query.to.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => Some(parse_date_bound(raw, true, meta, "to")?),
+        None => None,
+    };
+    if let (Some(from_dt), Some(to_dt)) = (from, to)
+        && from_dt > to_dt
+    {
+        return Err(ApiError::validation(
+            meta,
+            "`from` date must be on or before `to` date.",
+            "from",
+        ));
+    }
+    let plan = SearchQueryPlan::build_with_config(query.search, config, meta)?;
+    let limit = search::parse_limit(query.limit, config.max_limit, config.max_limit, meta)?;
+    let offset = search::parse_offset(query.offset, meta)?;
+    Ok(VoidRefundFilters {
+        event_type,
+        plan,
+        from,
+        to,
+        limit,
+        offset,
+    })
+}
+
+fn map_void_refund_row(row: &sqlx::postgres::PgRow) -> Result<serde_json::Value, sqlx::Error> {
+    Ok(serde_json::json!({
+        "hash_id": row.try_get::<Uuid, _>("hash_id")?,
+        "event_type": row.try_get::<String, _>("event_type")?,
+        "reference_type": row.try_get::<String, _>("reference_type")?,
+        "reference_id": row.try_get::<Option<i64>, _>("reference_id")?,
+        "table_name": row.try_get::<Option<String>, _>("table_name")?,
+        "item_name": row.try_get::<Option<String>, _>("item_name")?,
+        "quantity": row.try_get::<i32, _>("quantity")?,
+        "amount_affected": row.try_get::<Decimal, _>("amount_affected")?,
+        "reason_code": row.try_get::<String, _>("reason_code")?,
+        "reason_label": row.try_get::<String, _>("reason_label")?,
+        "custom_notes": row.try_get::<Option<String>, _>("custom_notes")?,
+        "performed_by": row.try_get::<Option<String>, _>("performed_by")?,
+        "created_at": row.try_get::<DateTime<Utc>, _>("created_at")?
+    }))
+}
+
 async fn list_void_refunds(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
+    Query(query): Query<VoidRefundListQuery>,
 ) -> Result<Response, ApiError> {
-    require_write(&auth, "invoices:read", meta)?;
-    let rows = sqlx::query(
-        r#"
-        SELECT hash_id, event_type, reference_type, reference_id,
-               table_name, item_name, quantity, amount_affected,
-               reason_code, reason_label, custom_notes, performed_by, created_at
-        FROM void_refund_logs
-        WHERE cafe_id = $1
-        ORDER BY created_at DESC
-        LIMIT 500
-        "#,
-    )
-    .bind(auth.cafe_id)
-    .fetch_all(&state.pool)
-    .await
+    if !auth.has_permission("invoices:read") && !auth.has_permission("invoices:write") {
+        return Err(ApiError::forbidden(meta));
+    }
+    let filters = parse_void_refund_filters(query, &state.search, meta)?;
+    let rows = match filters.plan.mode {
+        SearchMode::Empty => {
+            sqlx::query(
+                r#"
+                SELECT hash_id, event_type, reference_type, reference_id,
+                       table_name, item_name, quantity, amount_affected,
+                       reason_code, reason_label, custom_notes, performed_by, created_at
+                FROM void_refund_logs
+                WHERE cafe_id = $1
+                  AND ($2::text IS NULL OR event_type = $2)
+                  AND ($3::timestamptz IS NULL OR created_at >= $3)
+                  AND ($4::timestamptz IS NULL OR created_at <= $4)
+                ORDER BY created_at DESC, id DESC
+                LIMIT $5 OFFSET $6
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(filters.event_type.as_deref())
+            .bind(filters.from)
+            .bind(filters.to)
+            .bind(filters.limit)
+            .bind(filters.offset)
+            .fetch_all(&state.pool)
+            .await
+        }
+        SearchMode::PrefixOnly => {
+            sqlx::query(
+                r#"
+                SELECT hash_id, event_type, reference_type, reference_id,
+                       table_name, item_name, quantity, amount_affected,
+                       reason_code, reason_label, custom_notes, performed_by, created_at
+                FROM void_refund_logs
+                WHERE cafe_id = $1
+                  AND ($2::text IS NULL OR event_type = $2)
+                  AND ($3::timestamptz IS NULL OR created_at >= $3)
+                  AND ($4::timestamptz IS NULL OR created_at <= $4)
+                  AND (
+                      lower(reason_label) LIKE $5 ESCAPE E'\\'
+                      OR lower(COALESCE(item_name, '')) LIKE $5 ESCAPE E'\\'
+                      OR lower(COALESCE(table_name, '')) LIKE $5 ESCAPE E'\\'
+                      OR lower(COALESCE(custom_notes, '')) LIKE $5 ESCAPE E'\\'
+                  )
+                ORDER BY created_at DESC, id DESC
+                LIMIT $6 OFFSET $7
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(filters.event_type.as_deref())
+            .bind(filters.from)
+            .bind(filters.to)
+            .bind(&filters.plan.prefix_pattern)
+            .bind(filters.limit)
+            .bind(filters.offset)
+            .fetch_all(&state.pool)
+            .await
+        }
+        SearchMode::Full => {
+            let fuzzy = filters
+                .plan
+                .fuzzy_term
+                .as_deref()
+                .unwrap_or(&filters.plan.raw_normalized);
+            sqlx::query(
+                r#"
+                SELECT hash_id, event_type, reference_type, reference_id,
+                       table_name, item_name, quantity, amount_affected,
+                       reason_code, reason_label, custom_notes, performed_by, created_at
+                FROM void_refund_logs
+                WHERE cafe_id = $1
+                  AND ($2::text IS NULL OR event_type = $2)
+                  AND ($3::timestamptz IS NULL OR created_at >= $3)
+                  AND ($4::timestamptz IS NULL OR created_at <= $4)
+                  AND (
+                      (
+                          lower(reason_label) || ' ' || COALESCE(lower(item_name), '') || ' '
+                          || COALESCE(lower(table_name), '') || ' ' || COALESCE(lower(custom_notes), '')
+                      ) LIKE $5 ESCAPE E'\\'
+                      OR (
+                          $6 <> ''
+                          AND to_tsvector(
+                              'simple',
+                              COALESCE(reason_label, '') || ' ' || COALESCE(item_name, '') || ' '
+                              || COALESCE(table_name, '') || ' ' || COALESCE(custom_notes, '')
+                          ) @@ to_tsquery('simple', $6)
+                      )
+                      OR (
+                          lower(reason_label) || ' ' || COALESCE(lower(item_name), '') || ' '
+                          || COALESCE(lower(table_name), '') || ' ' || COALESCE(lower(custom_notes), '')
+                      ) % $7
+                      OR $7 <% (
+                          lower(reason_label) || ' ' || COALESCE(lower(item_name), '') || ' '
+                          || COALESCE(lower(table_name), '') || ' ' || COALESCE(lower(custom_notes), '')
+                      )
+                  )
+                ORDER BY
+                    CASE
+                        WHEN lower(reason_label) = $7 OR lower(COALESCE(item_name, '')) = $7 THEN 4
+                        WHEN lower(reason_label) LIKE $8 ESCAPE E'\\'
+                             OR lower(COALESCE(item_name, '')) LIKE $8 ESCAPE E'\\' THEN 3
+                        WHEN (
+                            lower(reason_label) || ' ' || COALESCE(lower(item_name), '') || ' '
+                            || COALESCE(lower(table_name), '') || ' ' || COALESCE(lower(custom_notes), '')
+                        ) LIKE $5 ESCAPE E'\\' THEN 2
+                        ELSE 1
+                    END DESC,
+                    GREATEST(
+                        similarity(lower(reason_label), $7)::float8,
+                        COALESCE(similarity(lower(item_name), $7)::float8, 0.0::float8),
+                        word_similarity(
+                            $7,
+                            lower(reason_label) || ' ' || COALESCE(lower(item_name), '') || ' '
+                            || COALESCE(lower(table_name), '') || ' ' || COALESCE(lower(custom_notes), '')
+                        )::float8
+                    ) DESC,
+                    created_at DESC,
+                    id DESC
+                LIMIT $9 OFFSET $10
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(filters.event_type.as_deref())
+            .bind(filters.from)
+            .bind(filters.to)
+            .bind(&filters.plan.contains_pattern)
+            .bind(&filters.plan.tsquery)
+            .bind(fuzzy)
+            .bind(&filters.plan.prefix_pattern)
+            .bind(filters.limit)
+            .bind(filters.offset)
+            .fetch_all(&state.pool)
+            .await
+        }
+    }
     .map_err(|error| ApiError::internal(meta, error))?;
     let logs = rows
         .iter()
-        .map(|row| {
-            Ok(serde_json::json!({
-                "hash_id": row.try_get::<Uuid, _>("hash_id")?,
-                "event_type": row.try_get::<String, _>("event_type")?,
-                "reference_type": row.try_get::<String, _>("reference_type")?,
-                "reference_id": row.try_get::<Option<i64>, _>("reference_id")?,
-                "table_name": row.try_get::<Option<String>, _>("table_name")?,
-                "item_name": row.try_get::<Option<String>, _>("item_name")?,
-                "quantity": row.try_get::<i32, _>("quantity")?,
-                "amount_affected": row.try_get::<Decimal, _>("amount_affected")?,
-                "reason_code": row.try_get::<String, _>("reason_code")?,
-                "reason_label": row.try_get::<String, _>("reason_label")?,
-                "custom_notes": row.try_get::<Option<String>, _>("custom_notes")?,
-                "performed_by": row.try_get::<Option<String>, _>("performed_by")?,
-                "created_at": row.try_get::<DateTime<Utc>, _>("created_at")?
-            }))
-        })
+        .map(map_void_refund_row)
         .collect::<Result<Vec<_>, sqlx::Error>>()
         .map_err(|error| ApiError::internal(meta, error))?;
     Ok(success(
@@ -600,6 +808,7 @@ async fn create_void_refund(
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "void_refund_logs").await;
     Ok(success(
         meta,
         StatusCode::CREATED,
@@ -988,5 +1197,87 @@ fn map_unique_conflict(meta: RequestMeta, error: sqlx::Error) -> ApiError {
         ApiError::conflict(meta)
     } else {
         ApiError::internal(meta, error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::{VoidRefundListQuery, parse_void_refund_filters};
+    use crate::{config::SearchConfig, error::RequestMeta};
+
+    fn meta() -> RequestMeta {
+        RequestMeta {
+            transaction_id: Uuid::new_v4(),
+        }
+    }
+
+    #[test]
+    fn void_refund_query_validation_rejects_bad_event_type_dates_and_bounds() {
+        let cfg = SearchConfig::default();
+
+        let valid = parse_void_refund_filters(
+            VoidRefundListQuery {
+                event_type: Some("refund".to_owned()),
+                search: Some("Latte".to_owned()),
+                from: Some("01-10-2026".to_owned()),
+                to: Some("18-10-2026".to_owned()),
+                limit: Some(50),
+                offset: Some(10),
+            },
+            &cfg,
+            meta(),
+        )
+        .unwrap();
+        assert_eq!(valid.event_type.as_deref(), Some("refund"));
+        assert_eq!(valid.limit, 50);
+        assert_eq!(valid.offset, 10);
+
+        assert!(
+            parse_void_refund_filters(
+                VoidRefundListQuery {
+                    event_type: Some("unknown_event".to_owned()),
+                    ..Default::default()
+                },
+                &cfg,
+                meta(),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_void_refund_filters(
+                VoidRefundListQuery {
+                    from: Some("20-10-2026".to_owned()),
+                    to: Some("10-10-2026".to_owned()),
+                    ..Default::default()
+                },
+                &cfg,
+                meta(),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_void_refund_filters(
+                VoidRefundListQuery {
+                    offset: Some(-1),
+                    ..Default::default()
+                },
+                &cfg,
+                meta(),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_void_refund_filters(
+                VoidRefundListQuery {
+                    limit: Some(501),
+                    ..Default::default()
+                },
+                &cfg,
+                meta(),
+            )
+            .is_err()
+        );
     }
 }

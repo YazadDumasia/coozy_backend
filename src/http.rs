@@ -23,7 +23,7 @@ use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
 use uuid::Uuid;
 
 use crate::{
-    config::{AppConfig, RateLimitConfig},
+    config::{AppConfig, RateLimitConfig, SearchConfig},
     database::CURRENT_SCHEMA_VERSION,
     error::{ApiError, FailureCode, RequestMeta},
     security::{PasswordService, TokenService},
@@ -43,6 +43,7 @@ mod orders;
 mod rate_limit;
 mod remaining;
 mod reports;
+mod search;
 mod security_alerts;
 mod sync;
 mod tables;
@@ -58,6 +59,7 @@ pub struct AppState {
     tokens: Arc<TokenService>,
     passwords: Arc<PasswordService>,
     rate_limit: RateLimitConfig,
+    search: SearchConfig,
     trusted_proxy_ips: Arc<HashSet<IpAddr>>,
     rate_limit_redis: Arc<OnceCell<ConnectionManager>>,
     cors_allowed_origins: Arc<Vec<String>>,
@@ -89,6 +91,7 @@ impl AppState {
             tokens: Arc::new(tokens),
             passwords: Arc::new(passwords),
             rate_limit,
+            search: SearchConfig::default(),
             trusted_proxy_ips: Arc::new(trusted_proxy_ips.into_iter().collect()),
             rate_limit_redis: Arc::new(OnceCell::new()),
             cors_allowed_origins: Arc::new(vec![
@@ -122,6 +125,7 @@ impl AppState {
             tokens: Arc::new(tokens),
             passwords: Arc::new(passwords),
             rate_limit: config.rate_limit,
+            search: config.search.clone(),
             trusted_proxy_ips: Arc::new(config.server.trusted_proxy_ips.iter().copied().collect()),
             rate_limit_redis: Arc::new(OnceCell::new()),
             cors_allowed_origins: Arc::new(config.server.cors_allowed_origins.clone()),
@@ -211,6 +215,7 @@ pub fn router(state: AppState, max_body_bytes: usize) -> Router {
         .merge(inventory::routes(state.clone()))
         .merge(operations::routes(state.clone()))
         .merge(reports::routes(state.clone()))
+        .merge(search::routes(state.clone()))
         .merge(sync::routes(state.clone()))
         .merge(websocket::routes(state.clone()))
         .merge(remaining::routes(state.clone()))
@@ -999,5 +1004,41 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_slice(&body).expect("error response should be JSON");
         assert_eq!(json["error"]["code"], "RESOURCE_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn search_suggestions_route_requires_authentication() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/coozy")
+            .expect("test database URL should be valid");
+        let redis =
+            redis::Client::open("redis://127.0.0.1/").expect("test Redis URL should be valid");
+        let tokens = TokenService::new(
+            b"development-only-test-secret-at-least-32-bytes",
+            "coozy-test",
+            "coozy-client-test",
+            900,
+        )
+        .expect("test signing key should be valid");
+        let state = AppState::new(pool, redis, tokens, RateLimitConfig::default(), Vec::new());
+        let app = super::search::routes(state.clone())
+            .with_state(state.clone())
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                super::request_context,
+            ));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/search/suggestions?q=lat")
+                    .header("x-transaction-id", Uuid::new_v4().to_string())
+                    .body(Body::empty())
+                    .expect("request should be well-formed"),
+            )
+            .await
+            .expect("router should handle unauthenticated request");
+
+        assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
     }
 }

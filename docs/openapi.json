@@ -256,8 +256,11 @@
     "/api/v1/menu/categories": {
       "get": {
         "tags": ["menu"],
-        "summary": "List menu categories with subcategories",
-        "parameters": [{"name": "search", "in": "query", "schema": {"type": "string"}}]
+        "summary": "List menu categories with smart search and bounded limit",
+        "parameters": [
+          {"name": "search", "in": "query", "schema": {"type": "string"}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 500}}
+        ]
       },
       "post": {"tags": ["menu"], "summary": "Create menu category"}
     },
@@ -270,13 +273,14 @@
     "/api/v1/menu/items": {
       "get": {
         "tags": ["menu"],
-        "summary": "List menu items with variations",
+        "summary": "List menu items with smart search and pagination",
         "parameters": [
-          {"name": "category_id", "in": "query", "schema": {"type": "integer"}},
+          {"name": "category_id", "in": "query", "schema": {"type": "string"}},
+          {"name": "category_hash_id", "in": "query", "schema": {"type": "string", "format": "uuid"}},
           {"name": "is_available", "in": "query", "schema": {"type": "boolean"}},
           {"name": "search", "in": "query", "schema": {"type": "string"}},
-          {"name": "page", "in": "query", "schema": {"type": "integer"}},
-          {"name": "limit", "in": "query", "schema": {"type": "integer"}}
+          {"name": "page", "in": "query", "schema": {"type": "integer", "minimum": 1}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 500}}
         ]
       },
       "post": {"tags": ["menu"], "summary": "Create menu item with variations"}
@@ -318,9 +322,23 @@
       "get": {
         "tags": ["customers"],
         "summary": "Search customers",
-        "parameters": [{"name": "search", "in": "query", "schema": {"type": "string"}}]
+        "parameters": [
+          {"name": "search", "in": "query", "schema": {"type": "string"}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 500}}
+        ]
       },
       "post": {"tags": ["customers"], "summary": "Create customer"}
+    },
+    "/api/v1/search/suggestions": {
+      "get": {
+        "tags": ["search"],
+        "summary": "Typeahead smart search suggestions across permitted resources",
+        "parameters": [
+          {"name": "q", "in": "query", "schema": {"type": "string"}},
+          {"name": "scope", "in": "query", "schema": {"type": "string", "enum": ["all", "menu_categories", "menu_items", "customers", "users", "void_refund_logs"]}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 25}}
+        ]
+      }
     },
     "/api/v1/reservations": {
       "get": {
@@ -463,12 +481,12 @@
         "tags": ["financial"],
         "summary": "List void/refund audit logs",
         "parameters": [
-          {"name": "event_type", "in": "query", "schema": {"type": "string"}},
+          {"name": "event_type", "in": "query", "schema": {"type": "string", "enum": ["item_void", "order_cancel", "invoice_void", "refund", "invoice_edit"]}},
           {"name": "search", "in": "query", "schema": {"type": "string"}},
-          {"name": "from", "in": "query", "schema": {"type": "string"}},
-          {"name": "to", "in": "query", "schema": {"type": "string"}},
-          {"name": "limit", "in": "query", "schema": {"type": "integer"}},
-          {"name": "offset", "in": "query", "schema": {"type": "integer"}}
+          {"name": "from", "in": "query", "description": "Inclusive UTC start bound (RFC 3339 or DD-MM-YYYY)", "schema": {"type": "string"}},
+          {"name": "to", "in": "query", "description": "Inclusive UTC end bound (RFC 3339 or DD-MM-YYYY)", "schema": {"type": "string"}},
+          {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 500}},
+          {"name": "offset", "in": "query", "schema": {"type": "integer", "minimum": 0, "maximum": 100000}}
         ]
       },
       "post": {"tags": ["financial"], "summary": "Create immutable void/refund log"}
@@ -567,8 +585,8 @@
               ]
             }
           },
-          {"name": "from", "in": "query", "schema": {"type": "string"}},
-          {"name": "to", "in": "query", "schema": {"type": "string"}},
+          {"name": "from", "in": "query", "description": "Inclusive UTC start bound (RFC 3339 or DD-MM-YYYY)", "schema": {"type": "string"}},
+          {"name": "to", "in": "query", "description": "Inclusive UTC end bound (RFC 3339 or DD-MM-YYYY)", "schema": {"type": "string"}},
           {"name": "format", "in": "query", "schema": {"type": "string", "enum": ["daily", "weekly", "monthly", "yearly"]}},
           {"name": "limit", "in": "query", "schema": {"type": "integer"}},
           {"name": "forecast_days", "in": "query", "schema": {"type": "integer"}},
@@ -594,8 +612,8 @@
               ]
             }
           },
-          {"name": "from", "in": "query", "schema": {"type": "string"}},
-          {"name": "to", "in": "query", "schema": {"type": "string"}}
+          {"name": "from", "in": "query", "description": "Inclusive UTC start bound (RFC 3339 or DD-MM-YYYY)", "schema": {"type": "string"}},
+          {"name": "to", "in": "query", "description": "Inclusive UTC end bound (RFC 3339 or DD-MM-YYYY)", "schema": {"type": "string"}}
         ]
       }
     },

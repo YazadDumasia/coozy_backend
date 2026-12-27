@@ -416,6 +416,11 @@ async fn apply_generic_mutation(
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    match entity_type {
+        "categories" => super::cache::invalidate(&state.redis, auth.cafe_id, "menu").await,
+        "customers" => super::cache::invalidate(&state.redis, auth.cafe_id, "customers").await,
+        _ => {}
+    }
     Ok(())
 }
 

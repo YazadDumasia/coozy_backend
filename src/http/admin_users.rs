@@ -17,6 +17,8 @@ use validator::Validate;
 use super::{
     AppState,
     auth::{self, AuthContext, authenticate, insert_audit_event, validate_payload},
+    cache,
+    search::{SearchMode, SearchQueryPlan},
     success,
 };
 use crate::error::{ApiError, RequestMeta};
@@ -185,8 +187,7 @@ async fn list_users(
 ) -> Result<Response, ApiError> {
     require_user_management(&auth, meta)?;
     let limit = page_size(query.limit, meta)?;
-    let search = super::cache::normalize_search(query.search, meta)?;
-    let search_pattern = search.as_deref().map(super::cache::prefix_pattern);
+    let plan = SearchQueryPlan::build_with_config(query.search, &state.search, meta)?;
     let cursor = if let Some(cursor_id) = query.cursor {
         Some(
             sqlx::query_as::<_, (DateTime<Utc>, i64)>(
@@ -206,8 +207,7 @@ async fn list_users(
         None
     };
 
-    let rows = sqlx::query(
-        r#"
+    const USER_SELECT_PREFIX: &str = r#"
         SELECT u.id, u.hash_id, u.first_name, u.last_name, u.username, u.email,
                u.phone_number, u.iso_code, u.gender, u.is_active, u.created_at,
                u.updated_at, role_data.roles, session_data.last_login_at
@@ -227,27 +227,93 @@ async fn list_users(
             FROM auth_sessions s
             WHERE s.user_id = u.id
         ) session_data ON TRUE
-        WHERE u.cafe_id = $1
-          AND ($2 OR u.is_active = TRUE)
-          AND ($3::text IS NULL OR lower(u.first_name) LIKE $3 ESCAPE E'\\'
-               OR lower(u.last_name) LIKE $3 ESCAPE E'\\'
-               OR lower(u.username) LIKE $3 ESCAPE E'\\'
-               OR lower(u.email) LIKE $3 ESCAPE E'\\'
-               OR u.phone_number LIKE $3 ESCAPE E'\\'
-               OR lower(u.iso_code) LIKE $3 ESCAPE E'\\')
-          AND ($4::timestamptz IS NULL OR (u.created_at, u.id) < ($4, $5))
-        ORDER BY u.created_at DESC, u.id DESC
-        LIMIT $6
-        "#,
-    )
-    .bind(auth.cafe_id)
-    .bind(query.include_inactive.unwrap_or(true))
-    .bind(search_pattern)
-    .bind(cursor.map(|(created_at, _)| created_at))
-    .bind(cursor.map(|(_, id)| id))
-    .bind(limit + 1)
-    .fetch_all(&state.pool)
-    .await
+    "#;
+    let include_inactive = query.include_inactive.unwrap_or(true);
+    let cursor_created_at = cursor.map(|(created_at, _)| created_at);
+    let cursor_id = cursor.map(|(_, id)| id);
+    let rows = match plan.mode {
+        SearchMode::Empty => {
+            let sql = format!(
+                "{USER_SELECT_PREFIX}
+                WHERE u.cafe_id = $1
+                  AND ($2 OR u.is_active = TRUE)
+                  AND ($3::timestamptz IS NULL OR (u.created_at, u.id) < ($3, $4))
+                ORDER BY u.created_at DESC, u.id DESC
+                LIMIT $5"
+            );
+            sqlx::query(&sql)
+                .bind(auth.cafe_id)
+                .bind(include_inactive)
+                .bind(cursor_created_at)
+                .bind(cursor_id)
+                .bind(limit + 1)
+                .fetch_all(&state.pool)
+                .await
+        }
+        SearchMode::PrefixOnly => {
+            let sql = format!(
+                "{USER_SELECT_PREFIX}
+                WHERE u.cafe_id = $1
+                  AND ($2 OR u.is_active = TRUE)
+                  AND (lower(u.first_name) LIKE $3 ESCAPE E'\\'
+                       OR lower(u.last_name) LIKE $3 ESCAPE E'\\'
+                       OR lower(u.username) LIKE $3 ESCAPE E'\\'
+                       OR lower(u.email) LIKE $3 ESCAPE E'\\'
+                       OR u.phone_number LIKE $3 ESCAPE E'\\'
+                       OR lower(u.iso_code) LIKE $3 ESCAPE E'\\')
+                  AND ($4::timestamptz IS NULL OR (u.created_at, u.id) < ($4, $5))
+                ORDER BY u.created_at DESC, u.id DESC
+                LIMIT $6"
+            );
+            sqlx::query(&sql)
+                .bind(auth.cafe_id)
+                .bind(include_inactive)
+                .bind(&plan.prefix_pattern)
+                .bind(cursor_created_at)
+                .bind(cursor_id)
+                .bind(limit + 1)
+                .fetch_all(&state.pool)
+                .await
+        }
+        SearchMode::Full => {
+            let fuzzy = plan.fuzzy_term.as_deref().unwrap_or(&plan.raw_normalized);
+            let sql = format!(
+                "{USER_SELECT_PREFIX}
+                WHERE u.cafe_id = $1
+                  AND ($2 OR u.is_active = TRUE)
+                  AND (
+                      (
+                          lower(u.first_name) || ' ' || lower(u.last_name) || ' '
+                          || lower(u.username) || ' ' || lower(u.email) || ' '
+                          || COALESCE(u.phone_number, '') || ' ' || lower(u.iso_code)
+                      ) LIKE $3 ESCAPE E'\\'
+                      OR (
+                          lower(u.first_name) || ' ' || lower(u.last_name) || ' '
+                          || lower(u.username) || ' ' || lower(u.email) || ' '
+                          || COALESCE(u.phone_number, '') || ' ' || lower(u.iso_code)
+                      ) % $4
+                      OR $4 <% (
+                          lower(u.first_name) || ' ' || lower(u.last_name) || ' '
+                          || lower(u.username) || ' ' || lower(u.email) || ' '
+                          || COALESCE(u.phone_number, '') || ' ' || lower(u.iso_code)
+                      )
+                  )
+                  AND ($5::timestamptz IS NULL OR (u.created_at, u.id) < ($5, $6))
+                ORDER BY u.created_at DESC, u.id DESC
+                LIMIT $7"
+            );
+            sqlx::query(&sql)
+                .bind(auth.cafe_id)
+                .bind(include_inactive)
+                .bind(&plan.contains_pattern)
+                .bind(fuzzy)
+                .bind(cursor_created_at)
+                .bind(cursor_id)
+                .bind(limit + 1)
+                .fetch_all(&state.pool)
+                .await
+        }
+    }
     .map_err(|error| ApiError::internal(meta, error))?;
     let has_more = rows.len() > limit as usize;
     let users = rows
@@ -401,6 +467,7 @@ async fn update_user(
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "users").await;
     let data = map_user(&row, roles, last_login_at, meta)?;
     tracing::debug!(user_id, "user profile updated");
     Ok(success(
@@ -497,6 +564,7 @@ async fn update_user_status(
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "users").await;
     if !request.is_active {
         auth::blacklist_user_before(&state, user_hash_id, chrono::Utc::now().timestamp()).await;
     }
@@ -668,6 +736,7 @@ async fn replace_user_roles(
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "users").await;
     Ok(success(
         meta,
         StatusCode::OK,

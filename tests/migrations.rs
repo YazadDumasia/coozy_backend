@@ -104,7 +104,7 @@ async fn clean_schema_initializes_and_reruns_without_duplicate_migrations()
                 );
                 assert_eq!(role_count, 8, "all specified role variants must be seeded");
                 assert_eq!(
-                    migration_count, 11,
+                    migration_count, 13,
                     "rerunning must not apply the migration twice"
                 );
                 assert_eq!(
@@ -159,14 +159,23 @@ async fn clean_schema_initializes_and_reruns_without_duplicate_migrations()
                          'idx_auth_sessions_user_created', \
                          'idx_user_permissions_permission_user', \
                          'idx_sync_queue_device_mutation', \
-                         'idx_sync_queue_batch'\
+                         'idx_sync_queue_batch', \
+                         'idx_menu_categories_cafe_name_trgm', \
+                         'idx_menu_items_cafe_name_trgm', \
+                         'idx_menu_items_cafe_search_tsv', \
+                         'idx_customers_cafe_name_trgm', \
+                         'idx_customers_cafe_phone_trgm', \
+                         'idx_customers_cafe_email_trgm', \
+                         'idx_user_logins_cafe_search_trgm', \
+                         'idx_void_refund_logs_cafe_search_trgm', \
+                         'idx_void_refund_logs_cafe_search_tsv'\
                      )",
                 )
                 .bind(&schema)
                 .fetch_one(&pool)
                 .await?;
                 assert_eq!(
-                    expected_index_count, 17,
+                    expected_index_count, 26,
                     "expected optimized service indexes"
                 );
                 Ok::<(), Box<dyn Error + Send + Sync>>(())
