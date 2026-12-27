@@ -26,6 +26,7 @@ pub enum ErrorKind {
     Conflict,
     IdempotencyConflict,
     InsufficientStock,
+    MfaRequired,
     RateLimited,
     PayloadTooLarge,
     ServiceUnavailable,
@@ -38,7 +39,9 @@ impl ErrorKind {
             Self::Validation | Self::InsufficientStock | Self::InvalidCurrentPassword => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
-            Self::Unauthenticated | Self::InvalidCredentials => StatusCode::UNAUTHORIZED,
+            Self::Unauthenticated | Self::InvalidCredentials | Self::MfaRequired => {
+                StatusCode::UNAUTHORIZED
+            }
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Conflict | Self::IdempotencyConflict => StatusCode::CONFLICT,
@@ -60,6 +63,7 @@ impl ErrorKind {
             Self::Conflict => "CONFLICT_STATE",
             Self::IdempotencyConflict => "IDEMPOTENCY_CONFLICT",
             Self::InsufficientStock => "INSUFFICIENT_STOCK",
+            Self::MfaRequired => "MFA_REQUIRED",
             Self::RateLimited => "RATE_LIMITED",
             Self::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
             Self::ServiceUnavailable => "SERVICE_UNAVAILABLE",
@@ -169,6 +173,19 @@ impl ApiError {
             kind: ErrorKind::InvalidCurrentPassword,
             message: "The current password provided does not match our records.".to_owned(),
             fields: Vec::new(),
+            meta,
+        }
+    }
+
+    pub fn mfa_required(meta: RequestMeta) -> Self {
+        Self {
+            kind: ErrorKind::MfaRequired,
+            message: "Multi-factor authentication verification code is required or invalid."
+                .to_owned(),
+            fields: vec![FieldError {
+                field: "totp_code".to_owned(),
+                reason: "mfa_required".to_owned(),
+            }],
             meta,
         }
     }

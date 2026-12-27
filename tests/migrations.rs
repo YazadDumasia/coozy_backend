@@ -99,12 +99,12 @@ async fn clean_schema_initializes_and_reruns_without_duplicate_migrations()
                 .await?;
 
                 assert_eq!(
-                    table_count, 66,
-                    "expected 65 domain/support tables plus migration history"
+                    table_count, 72,
+                    "expected 71 domain/support tables plus migration history"
                 );
                 assert_eq!(role_count, 8, "all specified role variants must be seeded");
                 assert_eq!(
-                    migration_count, 13,
+                    migration_count, 14,
                     "rerunning must not apply the migration twice"
                 );
                 assert_eq!(

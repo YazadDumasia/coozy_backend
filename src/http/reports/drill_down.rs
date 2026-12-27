@@ -138,7 +138,7 @@ async fn period_sales(
                 LEFT JOIN payment_modes pm ON pm.id = pt.payment_mode_id
                 WHERE pt.invoice_id = i.id
                   AND pt.payment_status = 'success'
-                  AND LOWER(COALESCE(NULLIF(TRIM(pt.payment_method_name), ''), pm.name, 'Other')) = LOWER($6)
+                  AND LOWER(COALESCE(NULLIF(TRIM(pt.payment_method_name), ''), pm.payment_method_name, 'Other')) = LOWER($6)
             )
             OR (
                 NOT EXISTS (
@@ -215,7 +215,7 @@ async fn period_sales(
         ),
         splits AS (
             SELECT
-                COALESCE(NULLIF(TRIM(pt.payment_method_name), ''), pm.name, 'Other') AS payment_method,
+                COALESCE(NULLIF(TRIM(pt.payment_method_name), ''), pm.payment_method_name, 'Other') AS payment_method,
                 pt.invoice_id,
                 pt.amount
             FROM payment_transactions pt
@@ -224,7 +224,7 @@ async fn period_sales(
             WHERE pt.payment_status = 'success'
             UNION ALL
             SELECT
-                COALESCE(NULLIF(TRIM(fi.payment_method_name), ''), pm.name, 'Cash') AS payment_method,
+                COALESCE(NULLIF(TRIM(fi.payment_method_name), ''), pm.payment_method_name, 'Cash') AS payment_method,
                 fi.id AS invoice_id,
                 fi.net_payment_amount AS amount
             FROM filtered_invoices fi

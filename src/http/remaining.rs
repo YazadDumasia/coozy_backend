@@ -56,6 +56,7 @@ struct PurchaseRequest {
     inventory_hash_id: Uuid,
     quantity: Decimal,
     purchase_price: Decimal,
+    unit_cost: Option<Decimal>,
     vendor_name: Option<String>,
     bill_number: Option<String>,
     purchase_date_time: Option<DateTime<Utc>>,
@@ -261,6 +262,13 @@ async fn list_purchases(
     let rows = sqlx::query(
         r#"
         SELECT hash_id, name, purchase_unit, purchase_qty, purchase_price,
+               COALESCE(
+                   unit_cost,
+                   CASE
+                       WHEN purchase_qty > 0 THEN ROUND(purchase_price / purchase_qty, 2)
+                       ELSE 0
+                   END
+               ) AS unit_cost,
                vendor_name, bill_number, purchase_date_time, created_at
         FROM purchase
         WHERE cafe_id = $1
@@ -281,6 +289,7 @@ async fn list_purchases(
                 "purchase_unit": row.try_get::<Option<String>, _>("purchase_unit")?,
                 "purchase_qty": row.try_get::<Decimal, _>("purchase_qty")?,
                 "purchase_price": row.try_get::<Decimal, _>("purchase_price")?,
+                "unit_cost": row.try_get::<Decimal, _>("unit_cost")?,
                 "vendor_name": row.try_get::<Option<String>, _>("vendor_name")?,
                 "bill_number": row.try_get::<Option<String>, _>("bill_number")?,
                 "purchase_date_time": row.try_get::<DateTime<Utc>, _>("purchase_date_time")?,
@@ -305,10 +314,15 @@ async fn create_purchase(
 ) -> Result<Response, ApiError> {
     require_write(&auth, "inventory:write", meta)?;
     validate_payload(&request, meta)?;
-    if request.quantity <= Decimal::ZERO || request.purchase_price.is_sign_negative() {
+    if request.quantity <= Decimal::ZERO
+        || request.purchase_price.is_sign_negative()
+        || request
+            .unit_cost
+            .is_some_and(|cost| cost.is_sign_negative())
+    {
         return Err(ApiError::validation(
             meta,
-            "quantity and purchase price must be valid positive values.",
+            "quantity, purchase_price, and unit_cost must be valid positive values.",
             "quantity",
         ));
     }
@@ -318,7 +332,7 @@ async fn create_purchase(
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
     let inventory = sqlx::query(
-        "SELECT id, name, purchase_unit, current_stock FROM inventory \
+        "SELECT id, name, purchase_unit, current_stock, cost_per_unit FROM inventory \
          WHERE hash_id = $1 AND cafe_id = $2 AND is_enabled = TRUE FOR UPDATE",
     )
     .bind(request.inventory_hash_id)
@@ -339,13 +353,46 @@ async fn create_purchase(
     let previous_stock: Decimal = inventory
         .try_get("current_stock")
         .map_err(|error| ApiError::internal(meta, error))?;
+    let previous_cost_per_unit: Decimal = inventory
+        .try_get("cost_per_unit")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let (total_purchase_cost, purchase_unit_cost, new_cost_per_unit) =
+        super::inventory::compute_purchase_costs(
+            request.quantity,
+            request.purchase_price,
+            request.unit_cost,
+            previous_stock,
+            previous_cost_per_unit,
+        );
     let new_stock = previous_stock + request.quantity;
     sqlx::query(
         "UPDATE inventory SET current_stock = $1, cost_per_unit = $2, updated_by = $3, updated_at = NOW() WHERE id = $4",
     )
     .bind(new_stock)
-    .bind(request.purchase_price)
+    .bind(new_cost_per_unit)
     .bind(auth.user_id)
+    .bind(inventory_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    sqlx::query(
+        r#"
+        UPDATE stock_alerts sa
+        SET status = 'reordered',
+            resolved_date = NOW(),
+            current_stock = $1
+        WHERE sa.cafe_id = $2
+          AND sa.inventory_id = $3
+          AND sa.status = 'active'
+          AND $1 > COALESCE(
+              (SELECT st.min_threshold FROM stock_thresholds st
+               WHERE st.cafe_id = $2 AND st.inventory_id = $3),
+              sa.min_threshold
+          )
+        "#,
+    )
+    .bind(new_stock)
+    .bind(auth.cafe_id)
     .bind(inventory_id)
     .execute(&mut *transaction)
     .await
@@ -373,9 +420,9 @@ async fn create_purchase(
         r#"
         INSERT INTO purchase
             (cafe_id, inventory_id, name, purchase_unit, purchase_qty,
-             purchase_price, vendor_name, bill_number, purchase_date_time,
+             purchase_price, unit_cost, vendor_name, bill_number, purchase_date_time,
              created_by, updated_by)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, NOW()), $10, $10)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, NOW()), $11, $11)
         RETURNING hash_id
         "#,
     )
@@ -384,7 +431,8 @@ async fn create_purchase(
     .bind(name)
     .bind(unit)
     .bind(request.quantity)
-    .bind(request.purchase_price)
+    .bind(total_purchase_cost)
+    .bind(purchase_unit_cost)
     .bind(&request.vendor_name)
     .bind(&request.bill_number)
     .bind(request.purchase_date_time)
@@ -522,6 +570,32 @@ async fn list_void_refunds(
         return Err(ApiError::forbidden(meta));
     }
     let filters = parse_void_refund_filters(query, &state.search, meta)?;
+    let cache_filter = format!(
+        "{}:{}:{}:{}:{}:{}",
+        filters.event_type.as_deref().unwrap_or(""),
+        filters.plan.raw_normalized,
+        filters.from.map(|d| d.timestamp()).unwrap_or_default(),
+        filters.to.map(|d| d.timestamp()).unwrap_or_default(),
+        filters.limit,
+        filters.offset,
+    );
+    let cache_key = cache::versioned_key(
+        &state.redis,
+        auth.cafe_id,
+        "void_refund_logs",
+        &cache_filter,
+    )
+    .await;
+    if let Some(ref key) = cache_key
+        && let Some(cached) = cache::get::<Vec<serde_json::Value>>(&state.redis, key).await
+    {
+        return Ok(success(
+            meta,
+            StatusCode::OK,
+            "Void and refund logs retrieved successfully.",
+            cached,
+        ));
+    }
     let rows = match filters.plan.mode {
         SearchMode::Empty => {
             sqlx::query(
@@ -661,6 +735,9 @@ async fn list_void_refunds(
         .map(map_void_refund_row)
         .collect::<Result<Vec<_>, sqlx::Error>>()
         .map_err(|error| ApiError::internal(meta, error))?;
+    if let Some(ref key) = cache_key {
+        cache::set(&state.redis, key, &logs).await;
+    }
     Ok(success(
         meta,
         StatusCode::OK,
@@ -745,22 +822,173 @@ async fn create_void_refund(
             "invoice_hash_id",
         ));
     }
-    if request.event_type == "invoice_void"
+    if request.event_type == "order_cancel" && order_id.is_none() {
+        return Err(ApiError::validation(
+            meta,
+            "order_hash_id is required for order_cancel events.",
+            "order_hash_id",
+        ));
+    }
+    let mut restored_menu_stock = false;
+    let mut resolved_amount_affected = request.amount_affected.unwrap_or(Decimal::ZERO);
+    if matches!(request.event_type.as_str(), "invoice_void" | "refund")
         && let Some(invoice_id) = invoice_id
     {
-        let updated = sqlx::query(
-            "UPDATE invoices SET is_deleted = TRUE, updated_by = $1, updated_at = NOW() \
-             WHERE id = $2 AND cafe_id = $3 AND is_deleted = FALSE",
+        let inv_deleted: bool = sqlx::query_scalar(
+            "SELECT is_deleted FROM invoices WHERE id = $1 AND cafe_id = $2 FOR UPDATE",
         )
-        .bind(auth.user_id)
         .bind(invoice_id)
         .bind(auth.cafe_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?
+        .ok_or_else(|| ApiError::not_found(meta))?;
+        if inv_deleted {
+            return Err(ApiError::conflict(meta));
+        }
+        let net_paid: Decimal = sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(SUM(
+                CASE
+                    WHEN payment_status = 'success' THEN amount
+                    WHEN payment_status = 'refunded' THEN -amount
+                    ELSE 0
+                END
+            ), 0)
+            FROM payment_transactions
+            WHERE cafe_id = $1 AND invoice_id = $2
+            "#,
+        )
+        .bind(auth.cafe_id)
+        .bind(invoice_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+        if request.event_type == "refund" {
+            let refund_amount = match request.amount_affected {
+                Some(amount) if amount > Decimal::ZERO && amount <= net_paid => amount.round_dp(2),
+                Some(_) => {
+                    return Err(ApiError::validation(
+                        meta,
+                        "amount_affected must be greater than 0 and at most remaining net paid amount.",
+                        "amount_affected",
+                    ));
+                }
+                None if net_paid > Decimal::ZERO => net_paid.round_dp(2),
+                None => return Err(ApiError::conflict(meta)),
+            };
+            resolved_amount_affected = refund_amount;
+            sqlx::query(
+                r#"
+                INSERT INTO payment_transactions
+                    (cafe_id, invoice_id, payment_method_name, amount,
+                     transaction_reference, payment_status)
+                VALUES ($1, $2, 'refund', $3, $4, 'refunded')
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(invoice_id)
+            .bind(refund_amount)
+            .bind(&request.reason_code)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+            sqlx::query(
+                "UPDATE invoices SET record_amount_paid = GREATEST(record_amount_paid - $1, 0), \
+                 updated_by = $2, updated_at = NOW() WHERE id = $3 AND cafe_id = $4",
+            )
+            .bind(refund_amount)
+            .bind(auth.user_id)
+            .bind(invoice_id)
+            .bind(auth.cafe_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+        } else {
+            resolved_amount_affected = net_paid.max(resolved_amount_affected);
+            sqlx::query(
+                "UPDATE invoices SET is_deleted = TRUE, record_amount_paid = 0, \
+                 updated_by = $1, updated_at = NOW() \
+                 WHERE id = $2 AND cafe_id = $3 AND is_deleted = FALSE",
+            )
+            .bind(auth.user_id)
+            .bind(invoice_id)
+            .bind(auth.cafe_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+            if net_paid > Decimal::ZERO {
+                sqlx::query(
+                    r#"
+                    INSERT INTO payment_transactions
+                        (cafe_id, invoice_id, payment_method_name, amount,
+                         transaction_reference, payment_status)
+                    VALUES ($1, $2, 'invoice_void', $3, $4, 'refunded')
+                    "#,
+                )
+                .bind(auth.cafe_id)
+                .bind(invoice_id)
+                .bind(net_paid)
+                .bind(&request.reason_code)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| ApiError::internal(meta, error))?;
+            }
+        }
+    }
+    if request.event_type == "order_cancel"
+        && let Some(oid) = order_id
+    {
+        let order_status: String = sqlx::query_scalar(
+            "SELECT status FROM orders WHERE id = $1 AND cafe_id = $2 AND is_deleted = FALSE FOR UPDATE",
+        )
+        .bind(oid)
+        .bind(auth.cafe_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?
+        .ok_or_else(|| ApiError::not_found(meta))?;
+        if order_status == "cancelled" {
+            return Err(ApiError::conflict(meta));
+        }
+        super::orders::restore_order_items_stock(&mut transaction, auth.cafe_id, oid, false, meta)
+            .await?;
+        sqlx::query(
+            "UPDATE order_items SET status = 'cancelled', updated_by = $1, updated_at = NOW() \
+             WHERE cafe_id = $2 AND order_id = $3 AND status <> 'cancelled'",
+        )
+        .bind(auth.user_id)
+        .bind(auth.cafe_id)
+        .bind(oid)
         .execute(&mut *transaction)
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
-        if updated.rows_affected() == 0 {
-            return Err(ApiError::conflict(meta));
+        sqlx::query(
+            "UPDATE orders SET status = 'cancelled', is_canceled = TRUE, \
+             updated_by = $1, updated_at = NOW() WHERE cafe_id = $2 AND id = $3",
+        )
+        .bind(auth.user_id)
+        .bind(auth.cafe_id)
+        .bind(oid)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+        if let Some(order_hash_id) = request.order_hash_id {
+            super::workers::enqueue_outbox_event(
+                &mut transaction,
+                auth.cafe_id,
+                "order.cancelled",
+                order_hash_id,
+                serde_json::json!({
+                    "order_hash_id": order_hash_id,
+                    "reason_code": request.reason_code,
+                    "source": "void_refund_log",
+                }),
+                meta,
+            )
+            .await?;
         }
+        restored_menu_stock = true;
     }
     let actor_identity = auth.user_hash_id.to_string();
     let row = sqlx::query(
@@ -782,7 +1010,7 @@ async fn create_void_refund(
     .bind(&request.table_name)
     .bind(&request.item_name)
     .bind(request.quantity.unwrap_or(1))
-    .bind(request.amount_affected.unwrap_or(Decimal::ZERO))
+    .bind(resolved_amount_affected)
     .bind(&request.reason_code)
     .bind(&request.reason_label)
     .bind(&request.custom_notes)
@@ -808,6 +1036,10 @@ async fn create_void_refund(
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    if restored_menu_stock {
+        state.trigger_outbox_relay();
+        cache::invalidate(&state.redis, auth.cafe_id, "menu").await;
+    }
     cache::invalidate(&state.redis, auth.cafe_id, "void_refund_logs").await;
     Ok(success(
         meta,
@@ -850,11 +1082,12 @@ async fn reorder_orders(
         .begin()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
-    for order_id in &request.order_ids {
+    for (position, order_id) in request.order_ids.iter().enumerate() {
         let result = sqlx::query(
-            "UPDATE orders SET updated_by = $1, updated_at = NOW() \
-             WHERE hash_id = $2 AND cafe_id = $3",
+            "UPDATE orders SET sort_order_index = $1, updated_by = $2, updated_at = NOW() \
+             WHERE hash_id = $3 AND cafe_id = $4 AND is_deleted = FALSE",
         )
+        .bind(position as i32)
         .bind(auth.user_id)
         .bind(order_id)
         .bind(auth.cafe_id)
@@ -916,11 +1149,34 @@ async fn get_profile(
             "preferred_language": row.try_get::<String, _>("preferred_language").map_err(|error| ApiError::internal(meta, error))?,
             "theme_mode": row.try_get::<String, _>("theme_mode").map_err(|error| ApiError::internal(meta, error))?,
             "primary_currency": row.try_get::<String, _>("primary_currency").map_err(|error| ApiError::internal(meta, error))?,
+            "secondary_currency": row.try_get::<String, _>("secondary_currency").map_err(|error| ApiError::internal(meta, error))?,
+            "enable_secondary_currency": row.try_get::<bool, _>("enable_secondary_currency").map_err(|error| ApiError::internal(meta, error))?,
+            "auto_print_kitchen_slip": row.try_get::<bool, _>("auto_print_kitchen_slip").map_err(|error| ApiError::internal(meta, error))?,
+            "auto_print_customer_receipt": row.try_get::<bool, _>("auto_print_customer_receipt").map_err(|error| ApiError::internal(meta, error))?,
+            "enable_detailed_item_remarks": row.try_get::<bool, _>("enable_detailed_item_remarks").map_err(|error| ApiError::internal(meta, error))?,
+            "enable_qr_scanner_order_placement": row.try_get::<bool, _>("enable_qr_scanner_order_placement").map_err(|error| ApiError::internal(meta, error))?,
             "enable_checkout_tip": row.try_get::<bool, _>("enable_checkout_tip").map_err(|error| ApiError::internal(meta, error))?,
             "enable_multi_tender_payment": row.try_get::<bool, _>("enable_multi_tender_payment").map_err(|error| ApiError::internal(meta, error))?,
-            "enable_split_bill": row.try_get::<bool, _>("enable_split_bill").map_err(|error| ApiError::internal(meta, error))?
+            "enable_split_bill": row.try_get::<bool, _>("enable_split_bill").map_err(|error| ApiError::internal(meta, error))?,
+            "navigate_to_menu_on_waitlist_seat": row.try_get::<bool, _>("navigate_to_menu_on_waitlist_seat").map_err(|error| ApiError::internal(meta, error))?
         }),
-        None => serde_json::json!({"preferred_language": "en", "theme_mode": "system"}),
+        None => serde_json::json!({
+            "avatar_url": Option::<String>::None,
+            "bio": Option::<String>::None,
+            "preferred_language": "en",
+            "theme_mode": "system",
+            "primary_currency": "₹",
+            "secondary_currency": "€",
+            "enable_secondary_currency": false,
+            "auto_print_kitchen_slip": false,
+            "auto_print_customer_receipt": false,
+            "enable_detailed_item_remarks": true,
+            "enable_qr_scanner_order_placement": false,
+            "enable_checkout_tip": true,
+            "enable_multi_tender_payment": true,
+            "enable_split_bill": true,
+            "navigate_to_menu_on_waitlist_seat": true
+        }),
     };
     Ok(success(
         meta,
@@ -1202,10 +1458,28 @@ fn map_unique_conflict(meta: RequestMeta, error: sqlx::Error) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
+    use rust_decimal::Decimal;
     use uuid::Uuid;
 
+    use super::super::inventory::compute_purchase_costs;
     use super::{VoidRefundListQuery, parse_void_refund_filters};
     use crate::{config::SearchConfig, error::RequestMeta};
+
+    #[test]
+    fn purchase_cost_computes_unit_cost_and_weighted_average() {
+        let (total, unit, weighted) = compute_purchase_costs(
+            Decimal::from_str("10").unwrap(),
+            Decimal::from_str("500.00").unwrap(),
+            None,
+            Decimal::from_str("10").unwrap(),
+            Decimal::from_str("30.00").unwrap(),
+        );
+        assert_eq!(total, Decimal::from_str("500.00").unwrap());
+        assert_eq!(unit, Decimal::from_str("50.00").unwrap());
+        assert_eq!(weighted, Decimal::from_str("40.00").unwrap());
+    }
 
     fn meta() -> RequestMeta {
         RequestMeta {

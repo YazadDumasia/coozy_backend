@@ -355,6 +355,8 @@ dependencies = [
  "redis",
  "rpassword",
  "rust_decimal",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
@@ -367,6 +369,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "validator",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

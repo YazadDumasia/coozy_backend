@@ -16,7 +16,7 @@ The server uses the TCP peer address by default and ignores forwarding headers f
 
 Every protected operation must check a named permission, and the tenant ID comes from the authenticated identity rather than client input. The generic `staff` role has no `staff:manage` permission; migration 4 removes the historical grant for existing databases. Assign the minimum needed role and permission set.
 
-Notifications are persisted for active staff with `orders:read` or `kitchen:read`, in the same transaction as order creation. Inbox reads and read-state mutations are scoped to both authenticated cafe and user. This provides durable in-app polling; external push delivery needs a separately configured provider and is not enabled.
+Notifications are persisted for active staff with `orders:read` or `kitchen:read`, in the same transaction as order creation, and transactionally enqueued in `outbox_events`. Background workers relay events to Redis Pub/Sub (`events:cafe:{cafe_hash_id}` and `kds:cafe:{cafe_hash_id}`) for KDS WebSocket subscribers and `GET /api/v1/notifications/stream` SSE clients, as well as delivering HMAC-SHA256 signed HTTPS webhooks (`webhooks` / `webhook_deliveries`) with exponential backoff and SSRF IP filtering.
 
 ## PostgreSQL backup and recovery
 
@@ -61,7 +61,15 @@ Every request, including health probes, must include a UUIDv4 `X-Transaction-ID`
 
 Errors use the standard JSON envelope with `success: false`, `transaction_id`, a UTC timestamp, stable error `code`, safe `message`, and optional `field_errors`. Internal causes are logged with the transaction ID; database/cache error text and credentials are not returned to clients. Health/readiness responses carry no configuration, secret, or connection details.
 
-Every HTTP 4xx/5xx response is also written to `api_failure_logs`, including transaction ID, authenticated cafe/user IDs when available, method, path without query parameters, status, error code, and occurrence time. Bodies, authorization data, and query strings are never stored. If no database connection is immediately available or the log write exceeds 250 ms, the request response is preserved and the logging failure is emitted through tracing. Failure logs currently have no automatic retention policy.
+Every HTTP 4xx/5xx response is also written to `api_failure_logs`, including transaction ID, authenticated cafe/user IDs when available, method, path without query parameters, status, error code, and occurrence time (readable via `GET /api/v1/admin/failure-logs`). Bodies, authorization data, and query strings are never stored. If no database connection is immediately available or the log write exceeds 250 ms, the request response is preserved and the logging failure is emitted through tracing.
+
+## Background workers and retention policy
+
+`spawn_background_workers` runs three background tasks alongside the HTTP server with coordinated graceful shutdown:
+
+1. **Outbox relay & webhook dispatcher**: Polls unpublished `outbox_events` (`next_attempt_at <= NOW()`), publishes real-time payloads to Redis (`events:cafe:{cafe_hash_id}` and `kds:cafe:{cafe_hash_id}`), and dispatches HTTPS `POST` payloads signed with `X-Coozy-Signature-256` (`HMAC-SHA256`) to matching active `webhooks` (blocking private/loopback/link-local/CGNAT IPs).
+2. **Sync queue drainer**: Claims `PENDING` (and retry-eligible `FAILED`) rows in `sync_queue` using `FOR UPDATE SKIP LOCKED`, loads the creator's RBAC context from PostgreSQL, and applies queued offline mutations.
+3. **Retention worker**: Runs hourly to prune `api_failure_logs` older than `server.failure_log_retention_days` (default `30` days), published `outbox_events` older than `14` days, `webhook_deliveries` older than `30` days, and expired/consumed `password_reset_tokens` older than `7` days.
 
 ## Local checks
 
@@ -83,7 +91,7 @@ TEST_DATABASE_URL='postgres://.../coozy_test' cargo test --test migrations -- --
 
 - Swagger-style UI: `GET /swagger-ui`
 - Versioned OpenAPI document: `GET /api/v1/openapi.json`
-- Prometheus-compatible process metric: `GET /metrics`
+- Prometheus-compatible process, HTTP, DB pool, WebSocket, outbox, and retention metrics: `GET /metrics` (`coozy_http_requests_total`, `coozy_db_pool_connections`, `coozy_ws_active_connections`, `coozy_outbox_events_published_total`, `coozy_retention_deleted_rows_total`, etc.)
 
 ## Docker
 

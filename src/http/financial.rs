@@ -29,6 +29,8 @@ struct CheckoutRequest {
     tax_percentage: Option<Decimal>,
     tip_amount: Option<Decimal>,
     tip_percentage: Option<Decimal>,
+    #[serde(default)]
+    extra_charge_amount: Option<Decimal>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Validate)]
@@ -57,6 +59,9 @@ struct CreateInvoiceRequest {
     tax_percentage: Option<Decimal>,
     tip_amount: Option<Decimal>,
     tip_percentage: Option<Decimal>,
+    #[serde(default)]
+    extra_charge_amount: Option<Decimal>,
+    cash_received: Option<Decimal>,
     #[validate(length(min = 1, max = 20))]
     tenders: Vec<Tender>,
 }
@@ -71,6 +76,7 @@ struct OfflineInvoicePayload {
     tax_percentage: Option<Decimal>,
     tip_amount: Option<Decimal>,
     tip_percentage: Option<Decimal>,
+    cash_received: Option<Decimal>,
     tenders: Vec<OfflineTenderPayload>,
 }
 
@@ -84,6 +90,7 @@ struct OfflineInvoiceMutationPayload {
     tax_percentage: Option<Decimal>,
     tip_amount: Option<Decimal>,
     tip_percentage: Option<Decimal>,
+    refund_amount: Option<Decimal>,
     tenders: Option<Vec<OfflineTenderPayload>>,
     reason: Option<String>,
 }
@@ -103,6 +110,8 @@ struct CheckoutData {
     discount_amount: Decimal,
     tax_amount: Decimal,
     tip_amount: Decimal,
+    #[serde(default)]
+    extra_charge_amount: Decimal,
     grand_total: Decimal,
     due_amount: Decimal,
 }
@@ -125,6 +134,8 @@ struct InvoiceData {
     discount_amount: Decimal,
     tax_amount: Decimal,
     tip_amount: Decimal,
+    #[serde(default)]
+    extra_charge_amount: Decimal,
     grand_total: Decimal,
     amount_paid: Decimal,
     due_amount: Decimal,
@@ -340,30 +351,32 @@ async fn create_invoice(
     let subtotal: Decimal = order
         .try_get("subtotal_amount")
         .map_err(|error| ApiError::internal(meta, error))?;
-    let discount = request.discount_amount.unwrap_or(Decimal::ZERO);
-    let tax_percent = request.tax_percentage.unwrap_or(Decimal::ZERO);
-    let tip_percent = request.tip_percentage.unwrap_or(Decimal::ZERO);
-    let tip = request
-        .tip_amount
-        .unwrap_or_else(|| subtotal * tip_percent / Decimal::from(100));
-    if discount < Decimal::ZERO
-        || tax_percent < Decimal::ZERO
-        || tip_percent < Decimal::ZERO
-        || tip < Decimal::ZERO
-        || discount > subtotal
-        || tax_percent > Decimal::from(100)
-        || tip_percent > Decimal::from(100)
-    {
-        return Err(ApiError::validation(
-            meta,
-            "Checkout adjustments are outside allowed ranges.",
-            "discount_amount",
-        ));
-    }
-    let taxable = subtotal - discount;
-    let tax = (taxable * tax_percent / Decimal::from(100)).round_dp(2);
-    let tip = tip.round_dp(2);
-    let grand_total = (taxable + tax + tip).round_dp(2);
+    let (discount, tax_percent, extra_charge) = resolve_default_adjustments_tx(
+        &mut transaction,
+        auth.cafe_id,
+        subtotal,
+        request.discount_amount,
+        request.tax_percentage,
+        request.extra_charge_amount,
+        meta,
+    )
+    .await?;
+    let totals = compute_checkout_totals(
+        subtotal,
+        discount,
+        extra_charge,
+        tax_percent,
+        request.tip_amount,
+        request.tip_percentage,
+        meta,
+    )?;
+    let discount = totals.discount;
+    let tax = totals.tax;
+    let tip = totals.tip;
+    let tip_percent = totals.tip_percent;
+    let extra_charge = totals.extra_charge;
+    let taxable = totals.taxable;
+    let grand_total = totals.grand_total;
     if tender_total < grand_total {
         return Err(ApiError::validation(
             meta,
@@ -388,15 +401,39 @@ async fn create_invoice(
     let iso_code: Option<String> = order
         .try_get("iso_code")
         .map_err(|error| ApiError::internal(meta, error))?;
+    let (cash_received, change_amount) =
+        compute_cash_and_change(grand_total, tender_total, request.cash_received, meta)?;
+    let primary_payment_method = request
+        .tenders
+        .first()
+        .map(|tender| tender.payment_method_name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    let primary_payment_mode_id = if let Some(ref method_name) = primary_payment_method {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM payment_modes \
+             WHERE cafe_id = $1 AND LOWER(payment_method_name) = LOWER($2) AND is_enabled = TRUE \
+             LIMIT 1",
+        )
+        .bind(auth.cafe_id)
+        .bind(method_name)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?
+    } else {
+        None
+    };
     let invoice_row = sqlx::query(
         r#"
         INSERT INTO invoices
             (invoice_number, cafe_id, hash_id, order_id, customer_id, customer_name,
-             phone_number, iso_code, tax_percentage, taxable_amount, tax_cost,
+             phone_number, iso_code, payment_mode_id, payment_method_name,
+             payment_method_details,
+             tax_percentage, taxable_amount, tax_cost,
              discount_type, discount_amount, total_cost, net_payment_amount,
-             record_amount_paid, tip_amount, tip_percentage, created_by, updated_by)
+             record_amount_paid, tip_amount, tip_percentage,
+             cash_received, change_amount, created_by, updated_by)
         VALUES ($1, $2, COALESCE($3, gen_random_uuid()), $4, $5, $6, $7, $8,
-                $9, $10, $11, 0, $12, $13, $13, $14, $15, $16, $17, $17)
+                $9, $10, $11, $12, $13, $14, 0, $15, $16, $16, $17, $18, $19, $20, $21, $22, $22)
         RETURNING id, hash_id, created_at
         "#,
     )
@@ -408,6 +445,9 @@ async fn create_invoice(
     .bind(customer_name)
     .bind(phone_number)
     .bind(iso_code)
+    .bind(primary_payment_mode_id)
+    .bind(primary_payment_method)
+    .bind(serde_json::json!({ "extra_charge_amount": extra_charge }))
     .bind(tax_percent)
     .bind(taxable)
     .bind(tax)
@@ -416,6 +456,8 @@ async fn create_invoice(
     .bind(grand_total)
     .bind(tip)
     .bind(tip_percent)
+    .bind(cash_received)
+    .bind(change_amount)
     .bind(auth.user_id)
     .fetch_one(&mut *transaction)
     .await
@@ -431,9 +473,10 @@ async fn create_invoice(
         .map_err(|error| ApiError::internal(meta, error))?;
     let order_items = sqlx::query(
         r#"
-        SELECT item_id, item_name, quantity, selling_price
+        SELECT id, item_id, item_name, quantity, selling_price
         FROM order_items
-        WHERE cafe_id = $1 AND order_id = $2
+        WHERE cafe_id = $1 AND order_id = $2 AND status <> 'cancelled'
+        ORDER BY id ASC
         "#,
     )
     .bind(auth.cafe_id)
@@ -442,6 +485,9 @@ async fn create_invoice(
     .await
     .map_err(|error| ApiError::internal(meta, error))?;
     for row in &order_items {
+        let order_item_id: i64 = row
+            .try_get("id")
+            .map_err(|error| ApiError::internal(meta, error))?;
         let item_id: Option<i64> = row
             .try_get("item_id")
             .map_err(|error| ApiError::internal(meta, error))?;
@@ -460,11 +506,12 @@ async fn create_invoice(
             INSERT INTO invoice_items
                 (cafe_id, invoice_id, order_item_id, item_id, item_name,
                  quantity, selling_price, total_price)
-            VALUES ($1, $2, NULL, $3, $4, $5, $6, $7)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             "#,
         )
         .bind(auth.cafe_id)
         .bind(invoice_row_id)
+        .bind(order_item_id)
         .bind(item_id)
         .bind(item_name)
         .bind(quantity)
@@ -500,6 +547,18 @@ async fn create_invoice(
     .execute(&mut *transaction)
     .await
     .map_err(|error| ApiError::internal(meta, error))?;
+    if let Some(cid) = customer_id {
+        super::customers::record_invoice_loyalty_tx(
+            &mut transaction,
+            auth.cafe_id,
+            cid,
+            order_id,
+            invoice_row_id,
+            grand_total,
+            meta,
+        )
+        .await?;
+    }
     insert_audit_event(
         &mut transaction,
         auth.cafe_id,
@@ -518,6 +577,7 @@ async fn create_invoice(
         discount_amount: discount,
         tax_amount: tax,
         tip_amount: tip,
+        extra_charge_amount: extra_charge,
         grand_total,
         amount_paid: tender_total,
         due_amount: Decimal::ZERO,
@@ -595,6 +655,8 @@ pub(super) async fn apply_offline_invoice(
         tax_percentage: invoice.tax_percentage,
         tip_amount: invoice.tip_amount,
         tip_percentage: invoice.tip_percentage,
+        extra_charge_amount: None,
+        cash_received: invoice.cash_received,
         tenders: invoice
             .tenders
             .into_iter()
@@ -950,12 +1012,15 @@ async fn void_or_refund_offline_invoice(
     .fetch_one(&mut *transaction)
     .await
     .map_err(|error| ApiError::internal(meta, error))?;
-    if operation == "REFUND" && net_paid <= Decimal::ZERO {
-        return Err(ApiError::conflict(meta));
-    }
+    let refund_amount = if operation == "VOID" {
+        net_paid
+    } else {
+        resolve_refund_amount(mutation.refund_amount, net_paid, meta)?
+    };
     if operation == "VOID" {
         sqlx::query(
-            "UPDATE invoices SET is_deleted = TRUE, updated_by = $1, updated_at = NOW() \
+            "UPDATE invoices SET is_deleted = TRUE, record_amount_paid = 0, \
+             updated_by = $1, updated_at = NOW() \
              WHERE cafe_id = $2 AND id = $3",
         )
         .bind(auth.user_id)
@@ -964,8 +1029,21 @@ async fn void_or_refund_offline_invoice(
         .execute(&mut *transaction)
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    } else if refund_amount > Decimal::ZERO {
+        sqlx::query(
+            "UPDATE invoices SET record_amount_paid = GREATEST(record_amount_paid - $1, 0), \
+             updated_by = $2, updated_at = NOW() \
+             WHERE cafe_id = $3 AND id = $4",
+        )
+        .bind(refund_amount)
+        .bind(auth.user_id)
+        .bind(auth.cafe_id)
+        .bind(invoice_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
     }
-    if net_paid > Decimal::ZERO {
+    if refund_amount > Decimal::ZERO {
         sqlx::query(
             r#"
             INSERT INTO payment_transactions
@@ -976,7 +1054,7 @@ async fn void_or_refund_offline_invoice(
         )
         .bind(auth.cafe_id)
         .bind(invoice_id)
-        .bind(net_paid)
+        .bind(refund_amount)
         .bind(operation)
         .execute(&mut *transaction)
         .await
@@ -997,7 +1075,7 @@ async fn void_or_refund_offline_invoice(
         "refund"
     })
     .bind(invoice_id)
-    .bind(net_paid)
+    .bind(refund_amount)
     .bind(operation)
     .bind(&mutation.reason)
     .bind(auth.user_id)
@@ -1320,7 +1398,7 @@ async fn get_invoice(
         r#"
         SELECT i.hash_id, i.invoice_number, o.hash_id AS order_hash_id,
                i.taxable_amount AS subtotal, i.discount_amount, i.tax_cost,
-               i.tip_amount, i.net_payment_amount AS grand_total,
+               i.tip_amount, i.payment_method_details, i.net_payment_amount AS grand_total,
                i.record_amount_paid, i.created_at
         FROM invoices i
         JOIN orders o ON o.id = i.order_id
@@ -1339,6 +1417,13 @@ async fn get_invoice(
     let amount_paid: Decimal = row
         .try_get("record_amount_paid")
         .map_err(|error| ApiError::internal(meta, error))?;
+    let details: serde_json::Value = row
+        .try_get("payment_method_details")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let extra_charge_amount = details
+        .get("extra_charge_amount")
+        .and_then(|v| serde_json::from_value::<Decimal>(v.clone()).ok())
+        .unwrap_or(Decimal::ZERO);
     let invoice = InvoiceData {
         hash_id: row
             .try_get("hash_id")
@@ -1361,6 +1446,7 @@ async fn get_invoice(
         tip_amount: row
             .try_get("tip_amount")
             .map_err(|error| ApiError::internal(meta, error))?,
+        extra_charge_amount,
         grand_total,
         amount_paid,
         due_amount: (grand_total - amount_paid).max(Decimal::ZERO),
@@ -1400,17 +1486,64 @@ async fn calculate(
     let subtotal: Decimal = row
         .try_get("subtotal_amount")
         .map_err(|error| ApiError::internal(meta, error))?;
+    let (discount, tax_percent, extra_charge) = resolve_default_adjustments_tx(
+        &mut transaction,
+        cafe_id,
+        subtotal,
+        request.discount_amount,
+        request.tax_percentage,
+        request.extra_charge_amount,
+        meta,
+    )
+    .await?;
     transaction
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
-    let discount = request.discount_amount.unwrap_or(Decimal::ZERO);
-    let tax_percent = request.tax_percentage.unwrap_or(Decimal::ZERO);
-    let tip_percent = request.tip_percentage.unwrap_or(Decimal::ZERO);
-    let tip = request
-        .tip_amount
-        .unwrap_or(subtotal * tip_percent / Decimal::from(100));
+    let totals = compute_checkout_totals(
+        subtotal,
+        discount,
+        extra_charge,
+        tax_percent,
+        request.tip_amount,
+        request.tip_percentage,
+        meta,
+    )?;
+    Ok(CheckoutData {
+        order_hash_id: request.order_hash_id,
+        subtotal,
+        discount_amount: totals.discount,
+        tax_amount: totals.tax,
+        tip_amount: totals.tip,
+        extra_charge_amount: totals.extra_charge,
+        grand_total: totals.grand_total,
+        due_amount: totals.grand_total,
+    })
+}
+
+struct CheckoutTotals {
+    discount: Decimal,
+    taxable: Decimal,
+    tax: Decimal,
+    tip: Decimal,
+    tip_percent: Decimal,
+    extra_charge: Decimal,
+    grand_total: Decimal,
+}
+
+fn compute_checkout_totals(
+    subtotal: Decimal,
+    discount: Decimal,
+    extra_charge: Decimal,
+    tax_percent: Decimal,
+    tip_amount: Option<Decimal>,
+    tip_percentage: Option<Decimal>,
+    meta: RequestMeta,
+) -> Result<CheckoutTotals, ApiError> {
+    let tip_percent = tip_percentage.unwrap_or(Decimal::ZERO);
+    let tip = tip_amount.unwrap_or_else(|| subtotal * tip_percent / Decimal::from(100));
     if discount < Decimal::ZERO
+        || extra_charge < Decimal::ZERO
         || tax_percent < Decimal::ZERO
         || tip_percent < Decimal::ZERO
         || tip < Decimal::ZERO
@@ -1424,19 +1557,100 @@ async fn calculate(
             "discount_amount",
         ));
     }
-    let taxable = subtotal - discount;
+    let taxable = (subtotal - discount).round_dp(2);
     let tax = (taxable * tax_percent / Decimal::from(100)).round_dp(2);
     let tip = tip.round_dp(2);
-    let grand_total = (taxable + tax + tip).round_dp(2);
-    Ok(CheckoutData {
-        order_hash_id: request.order_hash_id,
-        subtotal,
-        discount_amount: discount,
-        tax_amount: tax,
-        tip_amount: tip,
+    let extra_charge = extra_charge.round_dp(2);
+    let grand_total = (taxable + tax + tip + extra_charge).round_dp(2);
+    Ok(CheckoutTotals {
+        discount: discount.round_dp(2),
+        taxable,
+        tax,
+        tip,
+        tip_percent,
+        extra_charge,
         grand_total,
-        due_amount: grand_total,
     })
+}
+
+async fn resolve_default_adjustments_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    cafe_id: i64,
+    subtotal: Decimal,
+    explicit_discount: Option<Decimal>,
+    explicit_tax_percentage: Option<Decimal>,
+    explicit_extra_charge: Option<Decimal>,
+    meta: RequestMeta,
+) -> Result<(Decimal, Decimal, Decimal), ApiError> {
+    let tax_percent = match explicit_tax_percentage {
+        Some(value) => value,
+        None => sqlx::query_scalar::<_, Decimal>(
+            "SELECT COALESCE(SUM(rate_percent), 0)::NUMERIC(12,2) \
+             FROM taxes WHERE cafe_id = $1 AND is_enabled = TRUE AND is_default_add = TRUE",
+        )
+        .bind(cafe_id)
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?
+        .min(Decimal::from(100)),
+    };
+    let discount = match explicit_discount {
+        Some(value) => value,
+        None => {
+            let rows = sqlx::query(
+                "SELECT value, is_percentage FROM discounts \
+                 WHERE cafe_id = $1 AND is_enabled = TRUE AND is_default_add = TRUE",
+            )
+            .bind(cafe_id)
+            .fetch_all(&mut **transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+            let mut sum = Decimal::ZERO;
+            for row in rows {
+                let value: Decimal = row
+                    .try_get("value")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                let is_pct: bool = row
+                    .try_get("is_percentage")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                sum += if is_pct {
+                    subtotal * value / Decimal::from(100)
+                } else {
+                    value
+                };
+            }
+            sum.round_dp(2).min(subtotal)
+        }
+    };
+    let extra_charge = match explicit_extra_charge {
+        Some(value) => value,
+        None => {
+            let rows = sqlx::query(
+                "SELECT value, is_percentage FROM extra_charges \
+                 WHERE cafe_id = $1 AND is_enabled = TRUE AND is_default_add = TRUE",
+            )
+            .bind(cafe_id)
+            .fetch_all(&mut **transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+            let mut sum = Decimal::ZERO;
+            for row in rows {
+                let value: Decimal = row
+                    .try_get("value")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                let is_pct: bool = row
+                    .try_get("is_percentage")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                sum += if is_pct {
+                    subtotal * value / Decimal::from(100)
+                } else {
+                    value
+                };
+            }
+            sum.round_dp(2)
+        }
+    };
+    Ok((discount, tax_percent, extra_charge))
 }
 
 #[allow(dead_code)]
@@ -1491,10 +1705,57 @@ fn validate_offline_invoice_mutation(
     Ok(())
 }
 
+fn compute_cash_and_change(
+    grand_total: Decimal,
+    tender_total: Decimal,
+    explicit_cash_received: Option<Decimal>,
+    meta: RequestMeta,
+) -> Result<(Decimal, Decimal), ApiError> {
+    let cash_received = match explicit_cash_received {
+        Some(value) => {
+            if value.is_sign_negative() || value < grand_total {
+                return Err(ApiError::validation(
+                    meta,
+                    "cash_received must be greater than or equal to grand_total.",
+                    "cash_received",
+                ));
+            }
+            value.round_dp(2)
+        }
+        None => tender_total.round_dp(2),
+    };
+    let change_amount = (cash_received - grand_total).max(Decimal::ZERO).round_dp(2);
+    Ok((cash_received, change_amount))
+}
+
+fn resolve_refund_amount(
+    requested_refund: Option<Decimal>,
+    net_paid: Decimal,
+    meta: RequestMeta,
+) -> Result<Decimal, ApiError> {
+    if net_paid <= Decimal::ZERO {
+        return Err(ApiError::conflict(meta));
+    }
+    match requested_refund {
+        Some(amount) => {
+            if amount <= Decimal::ZERO || amount > net_paid {
+                return Err(ApiError::validation(
+                    meta,
+                    "refund_amount must be greater than 0 and at most remaining net paid amount.",
+                    "refund_amount",
+                ));
+            }
+            Ok(amount.round_dp(2))
+        }
+        None => Ok(net_paid.round_dp(2)),
+    }
+}
+
 #[cfg(test)]
 mod financial_hardening_tests {
     use super::{
-        OfflineInvoiceMutationPayload, OfflineTenderPayload, validate_offline_invoice_mutation,
+        OfflineInvoiceMutationPayload, OfflineTenderPayload, compute_cash_and_change,
+        compute_checkout_totals, resolve_refund_amount, validate_offline_invoice_mutation,
     };
     use crate::error::RequestMeta;
     use rust_decimal::Decimal;
@@ -1510,6 +1771,7 @@ mod financial_hardening_tests {
             tax_percentage: None,
             tip_amount: None,
             tip_percentage: None,
+            refund_amount: None,
             tenders: None,
             reason: None,
         }
@@ -1531,5 +1793,80 @@ mod financial_hardening_tests {
             transaction_reference: None,
         }]);
         assert!(validate_offline_invoice_mutation("UPDATE", &p, meta).is_ok());
+    }
+
+    #[test]
+    fn cash_change_and_partial_refund_invariants_hold() {
+        let meta = RequestMeta {
+            transaction_id: Uuid::new_v4(),
+        };
+        let grand = Decimal::from_str("150.00").unwrap();
+        let (cash, change) =
+            compute_cash_and_change(grand, Decimal::from_str("200.00").unwrap(), None, meta)
+                .unwrap();
+        assert_eq!(cash, Decimal::from_str("200.00").unwrap());
+        assert_eq!(change, Decimal::from_str("50.00").unwrap());
+
+        let (cash2, change2) = compute_cash_and_change(
+            grand,
+            grand,
+            Some(Decimal::from_str("500.00").unwrap()),
+            meta,
+        )
+        .unwrap();
+        assert_eq!(cash2, Decimal::from_str("500.00").unwrap());
+        assert_eq!(change2, Decimal::from_str("350.00").unwrap());
+        assert!(
+            compute_cash_and_change(
+                grand,
+                grand,
+                Some(Decimal::from_str("100.00").unwrap()),
+                meta
+            )
+            .is_err()
+        );
+
+        let net_paid = Decimal::from_str("150.00").unwrap();
+        assert_eq!(
+            resolve_refund_amount(Some(Decimal::from_str("40.00").unwrap()), net_paid, meta)
+                .unwrap(),
+            Decimal::from_str("40.00").unwrap()
+        );
+        assert_eq!(
+            resolve_refund_amount(None, net_paid, meta).unwrap(),
+            net_paid
+        );
+        assert!(
+            resolve_refund_amount(Some(Decimal::from_str("150.01").unwrap()), net_paid, meta)
+                .is_err()
+        );
+
+        let totals = compute_checkout_totals(
+            Decimal::from_str("100.00").unwrap(),
+            Decimal::from_str("10.00").unwrap(),
+            Decimal::from_str("5.00").unwrap(),
+            Decimal::from_str("10.00").unwrap(),
+            None,
+            Some(Decimal::from_str("5.00").unwrap()),
+            meta,
+        )
+        .unwrap();
+        assert_eq!(totals.taxable, Decimal::from_str("90.00").unwrap());
+        assert_eq!(totals.tax, Decimal::from_str("9.00").unwrap());
+        assert_eq!(totals.tip, Decimal::from_str("5.00").unwrap());
+        assert_eq!(totals.extra_charge, Decimal::from_str("5.00").unwrap());
+        assert_eq!(totals.grand_total, Decimal::from_str("109.00").unwrap());
+        assert!(
+            compute_checkout_totals(
+                Decimal::from(50),
+                Decimal::from(60),
+                Decimal::ZERO,
+                Decimal::ZERO,
+                None,
+                None,
+                meta
+            )
+            .is_err()
+        );
     }
 }

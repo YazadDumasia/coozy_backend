@@ -27,12 +27,13 @@ pub async fn handle_report(
     auth: &AuthContext,
     report_name: &str,
     query: &ReportQuery,
+    max_report_days: i64,
     meta: RequestMeta,
 ) -> Result<Option<Value>, ApiError> {
     let val = match report_name {
         "sales-trends" => sales_trends(pool, auth.cafe_id, query, meta).await?,
         "daily-sales" => daily_sales(pool, auth.cafe_id, query, meta).await?,
-        "monthly-sales" => monthly_sales(pool, auth.cafe_id, query, meta).await?,
+        "monthly-sales" => monthly_sales(pool, auth.cafe_id, query, max_report_days, meta).await?,
         "menu-item-sales" => menu_item_sales(pool, auth.cafe_id, query, meta).await?,
         "payment-modes" => payment_modes(pool, auth.cafe_id, query, meta).await?,
         "sales-dashboard" => sales_dashboard(pool, auth.cafe_id, query, meta).await?,
@@ -236,9 +237,10 @@ async fn monthly_sales(
     pool: &PgPool,
     cafe_id: i64,
     query: &ReportQuery,
+    max_report_days: i64,
     meta: RequestMeta,
 ) -> Result<Value, ApiError> {
-    let (from, to) = resolve_date_range(query, meta, 365)?;
+    let (from, to) = resolve_date_range(query, meta, 365.min(max_report_days.max(1)))?;
     let sql = format!(
         r#"
         WITH invoice_months AS (
@@ -398,7 +400,7 @@ async fn payment_modes(
         r#"
         WITH split_payments AS (
             SELECT
-                COALESCE(NULLIF(TRIM(pt.payment_method_name), ''), pm.name, 'Other') AS payment_method,
+                COALESCE(NULLIF(TRIM(pt.payment_method_name), ''), pm.payment_method_name, 'Other') AS payment_method,
                 pt.invoice_id,
                 pt.amount AS amount
             FROM payment_transactions pt
@@ -411,7 +413,7 @@ async fn payment_modes(
               AND pt.payment_status = 'success'
             UNION ALL
             SELECT
-                COALESCE(NULLIF(TRIM(i.payment_method_name), ''), pm.name, 'Cash') AS payment_method,
+                COALESCE(NULLIF(TRIM(i.payment_method_name), ''), pm.payment_method_name, 'Cash') AS payment_method,
                 i.id AS invoice_id,
                 i.net_payment_amount AS amount
             FROM invoices i

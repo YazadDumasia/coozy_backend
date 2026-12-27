@@ -3,14 +3,15 @@ use std::collections::HashSet;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Extension, Path, State},
-    http::{Request, StatusCode},
+    extract::{Extension, Path, Query, State},
+    http::{HeaderMap, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
 };
 use chrono::{DateTime, Utc};
 use rand_core::{OsRng, RngCore};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -71,17 +72,102 @@ struct KeySummary {
     rate_limit_per_minute: i32,
 }
 
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+struct CreateWebhookRequest {
+    #[validate(length(min = 1, max = 120))]
+    name: String,
+    #[validate(length(min = 8, max = 1000))]
+    target_url: String,
+    #[validate(length(min = 1, max = 50))]
+    events: Vec<String>,
+    is_active: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+struct UpdateWebhookRequest {
+    #[validate(length(min = 1, max = 120))]
+    name: Option<String>,
+    #[validate(length(min = 8, max = 1000))]
+    target_url: Option<String>,
+    #[validate(length(min = 1, max = 50))]
+    events: Option<Vec<String>>,
+    is_active: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IntegrationOrdersQuery {
+    status: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeliveriesQuery {
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct WebhookSummary {
+    hash_id: Uuid,
+    name: String,
+    target_url: String,
+    events: Vec<String>,
+    is_active: bool,
+    has_signing_secret: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize)]
+struct WebhookCreated {
+    hash_id: Uuid,
+    name: String,
+    target_url: String,
+    events: Vec<String>,
+    is_active: bool,
+    signing_secret: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
 pub fn routes(state: AppState) -> Router<AppState> {
     let admin = Router::new()
         .route("/api/v1/admin/api-keys", get(list_keys).post(create_key))
         .route("/api/v1/admin/api-keys/{key_id}/rotate", post(rotate_key))
         .route("/api/v1/admin/api-keys/{key_id}", delete(revoke_key))
+        .route(
+            "/api/v1/admin/webhooks",
+            get(list_webhooks).post(create_webhook),
+        )
+        .route(
+            "/api/v1/admin/webhooks/{webhook_id}",
+            patch(update_webhook).delete(delete_webhook),
+        )
+        .route(
+            "/api/v1/admin/webhooks/{webhook_id}/rotate-secret",
+            post(rotate_webhook_secret),
+        )
+        .route(
+            "/api/v1/admin/webhooks/{webhook_id}/deliveries",
+            get(list_webhook_deliveries),
+        )
+        .route(
+            "/api/v1/admin/webhooks/{webhook_id}/test",
+            post(test_webhook),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::authenticate,
         ));
     let integration = Router::new()
         .route("/api/v1/integrations/ping", get(api_key_ping))
+        .route("/api/v1/integrations/menu", get(integration_menu))
+        .route(
+            "/api/v1/integrations/orders",
+            get(integration_list_orders).post(integration_create_order),
+        )
+        .route("/api/v1/integrations/inventory", get(integration_inventory))
         .route_layer(middleware::from_fn_with_state(state, authenticate_api_key));
     admin.merge(integration)
 }
@@ -115,6 +201,677 @@ async fn api_key_ping(
             "client_hash_id": client_hash_id,
             "cafe_hash_id": cafe_hash_id,
             "scopes": key.scopes
+        }),
+    ))
+}
+
+async fn integration_menu(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(key): Extension<ApiKeyContext>,
+) -> Result<Response, ApiError> {
+    if !key.scopes.contains("menu:read") && !key.scopes.contains("integrations:read") {
+        return Err(ApiError::forbidden(meta));
+    }
+    let categories = sqlx::query(
+        r#"
+        SELECT hash_id, name, position, is_active, updated_at
+        FROM menu_categories
+        WHERE cafe_id = $1 AND is_deleted = FALSE AND is_active = TRUE
+        ORDER BY position ASC, name ASC
+        "#,
+    )
+    .bind(key.cafe_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let items = sqlx::query(
+        r#"
+        SELECT mi.hash_id, c.hash_id AS category_hash_id, mi.name, mi.description,
+               mi.food_type, mi.selling_price, mi.stock_quantity, mi.is_today_available,
+               mi.sort_order_index, mi.updated_at
+        FROM menu_items mi
+        LEFT JOIN menu_categories c ON c.id = mi.category_id
+        WHERE mi.cafe_id = $1 AND mi.is_deleted = FALSE AND mi.is_today_available = TRUE
+        ORDER BY mi.sort_order_index ASC, mi.name ASC
+        "#,
+    )
+    .bind(key.cafe_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    let cats_json: Vec<serde_json::Value> = categories
+        .iter()
+        .map(|row| {
+            Ok(serde_json::json!({
+                "hash_id": row.try_get::<Uuid, _>("hash_id")?,
+                "name": row.try_get::<String, _>("name")?,
+                "position": row.try_get::<i32, _>("position")?,
+                "is_active": row.try_get::<bool, _>("is_active")?,
+                "updated_at": row.try_get::<DateTime<Utc>, _>("updated_at")?,
+            }))
+        })
+        .collect::<Result<_, sqlx::Error>>()
+        .map_err(|error| ApiError::internal(meta, error))?;
+
+    let items_json: Vec<serde_json::Value> = items
+        .iter()
+        .map(|row| {
+            Ok(serde_json::json!({
+                "hash_id": row.try_get::<Uuid, _>("hash_id")?,
+                "category_hash_id": row.try_get::<Option<Uuid>, _>("category_hash_id")?,
+                "name": row.try_get::<String, _>("name")?,
+                "description": row.try_get::<Option<String>, _>("description")?,
+                "food_type": row.try_get::<String, _>("food_type")?,
+                "selling_price": row.try_get::<Decimal, _>("selling_price")?,
+                "stock_quantity": row.try_get::<Decimal, _>("stock_quantity")?,
+                "is_today_available": row.try_get::<bool, _>("is_today_available")?,
+                "sort_order_index": row.try_get::<i32, _>("sort_order_index")?,
+                "updated_at": row.try_get::<DateTime<Utc>, _>("updated_at")?,
+            }))
+        })
+        .collect::<Result<_, sqlx::Error>>()
+        .map_err(|error| ApiError::internal(meta, error))?;
+
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Integration menu catalog retrieved successfully.",
+        serde_json::json!({
+            "categories": cats_json,
+            "items": items_json,
+        }),
+    ))
+}
+
+async fn integration_list_orders(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(key): Extension<ApiKeyContext>,
+    Query(query): Query<IntegrationOrdersQuery>,
+) -> Result<Response, ApiError> {
+    if !key.scopes.contains("orders:read") && !key.scopes.contains("integrations:read") {
+        return Err(ApiError::forbidden(meta));
+    }
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let status = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let rows = sqlx::query(
+        r#"
+        SELECT o.hash_id, t.hash_id AS table_hash_id, o.table_name_text,
+               o.customer_name, o.order_type, o.status,
+               o.subtotal_amount, o.discount_amount, o.tax_amount, o.grand_total,
+               o.placed_at, o.updated_at
+        FROM orders o
+        LEFT JOIN table_info t ON t.id = o.table_info_id
+        WHERE o.cafe_id = $1 AND o.is_deleted = FALSE
+          AND ($2::text IS NULL OR o.status = $2)
+        ORDER BY o.created_at DESC, o.id DESC
+        LIMIT $3
+        "#,
+    )
+    .bind(key.cafe_id)
+    .bind(status)
+    .bind(limit)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let orders: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            Ok(serde_json::json!({
+                "hash_id": row.try_get::<Uuid, _>("hash_id")?,
+                "table_hash_id": row.try_get::<Option<Uuid>, _>("table_hash_id")?,
+                "table_name": row.try_get::<Option<String>, _>("table_name_text")?,
+                "customer_name": row.try_get::<Option<String>, _>("customer_name")?,
+                "order_type": row.try_get::<String, _>("order_type")?,
+                "status": row.try_get::<String, _>("status")?,
+                "subtotal_amount": row.try_get::<Decimal, _>("subtotal_amount")?,
+                "discount_amount": row.try_get::<Decimal, _>("discount_amount")?,
+                "tax_amount": row.try_get::<Decimal, _>("tax_amount")?,
+                "grand_total": row.try_get::<Decimal, _>("grand_total")?,
+                "placed_at": row.try_get::<Option<DateTime<Utc>>, _>("placed_at")?,
+                "updated_at": row.try_get::<DateTime<Utc>, _>("updated_at")?,
+            }))
+        })
+        .collect::<Result<_, sqlx::Error>>()
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Integration orders retrieved successfully.",
+        orders,
+    ))
+}
+
+async fn integration_create_order(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(key): Extension<ApiKeyContext>,
+    Json(request): Json<super::orders::CreateOrderRequest>,
+) -> Result<Response, ApiError> {
+    if !key.scopes.contains("orders:write") {
+        return Err(ApiError::forbidden(meta));
+    }
+    let owner_user_id = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT owner_user_id FROM api_clients WHERE id = $1 AND cafe_id = $2",
+    )
+    .bind(key.client_id)
+    .bind(key.cafe_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .flatten();
+    let order = super::orders::execute_create_order(
+        &state,
+        &headers,
+        key.cafe_id,
+        owner_user_id,
+        request,
+        meta,
+    )
+    .await?;
+    Ok(success(
+        meta,
+        StatusCode::CREATED,
+        "Integration order created successfully.",
+        order,
+    ))
+}
+
+async fn integration_inventory(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(key): Extension<ApiKeyContext>,
+) -> Result<Response, ApiError> {
+    if !key.scopes.contains("inventory:read") && !key.scopes.contains("integrations:read") {
+        return Err(ApiError::forbidden(meta));
+    }
+    let rows = sqlx::query(
+        r#"
+        SELECT i.hash_id, i.name, i.purchase_unit, i.current_stock, i.cost_per_unit,
+               st.min_threshold, i.updated_at
+        FROM inventory i
+        LEFT JOIN stock_thresholds st ON st.inventory_id = i.id AND st.cafe_id = i.cafe_id
+        WHERE i.cafe_id = $1 AND i.is_enabled = TRUE
+        ORDER BY i.name ASC
+        "#,
+    )
+    .bind(key.cafe_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let items: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            Ok(serde_json::json!({
+                "hash_id": row.try_get::<Uuid, _>("hash_id")?,
+                "name": row.try_get::<String, _>("name")?,
+                "purchase_unit": row.try_get::<String, _>("purchase_unit")?,
+                "current_stock": row.try_get::<Decimal, _>("current_stock")?,
+                "cost_per_unit": row.try_get::<Decimal, _>("cost_per_unit")?,
+                "min_threshold": row.try_get::<Option<Decimal>, _>("min_threshold")?,
+                "updated_at": row.try_get::<DateTime<Utc>, _>("updated_at")?,
+            }))
+        })
+        .collect::<Result<_, sqlx::Error>>()
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Integration inventory retrieved successfully.",
+        items,
+    ))
+}
+
+fn validate_webhook_events(meta: RequestMeta, events: &[String]) -> Result<Vec<String>, ApiError> {
+    if events.is_empty() || events.len() > 50 {
+        return Err(ApiError::validation(
+            meta,
+            "events must contain between 1 and 50 event filters.",
+            "events",
+        ));
+    }
+    let mut cleaned = Vec::with_capacity(events.len());
+    let mut seen = HashSet::new();
+    for raw in events {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 100
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._*".contains(&b))
+        {
+            return Err(ApiError::validation(
+                meta,
+                "Each webhook event filter must contain only lowercase letters, digits, '.', '_', or '*'.",
+                "events",
+            ));
+        }
+        if seen.insert(trimmed.to_owned()) {
+            cleaned.push(trimmed.to_owned());
+        }
+    }
+    Ok(cleaned)
+}
+
+async fn list_webhooks(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<Response, ApiError> {
+    require_key_permission(&auth, meta)?;
+    let rows = sqlx::query(
+        r#"
+        SELECT hash_id, name, target_url, events, is_active, created_at, updated_at
+        FROM webhooks
+        WHERE cafe_id = $1
+        ORDER BY created_at DESC, id DESC
+        LIMIT 100
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let hooks: Vec<WebhookSummary> = rows
+        .iter()
+        .map(|row| {
+            Ok(WebhookSummary {
+                hash_id: row.try_get("hash_id")?,
+                name: row.try_get("name")?,
+                target_url: row.try_get("target_url")?,
+                events: row.try_get("events")?,
+                is_active: row.try_get("is_active")?,
+                has_signing_secret: true,
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+            })
+        })
+        .collect::<Result<_, sqlx::Error>>()
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Webhooks retrieved successfully.",
+        hooks,
+    ))
+}
+
+async fn create_webhook(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<CreateWebhookRequest>,
+) -> Result<Response, ApiError> {
+    require_key_permission(&auth, meta)?;
+    auth::validate_payload(&request, meta)?;
+    let name = super::validation::trim_non_empty(meta, "name", &request.name, 120)?;
+    let target_url = super::workers::validate_webhook_registration_url(meta, &request.target_url)?;
+    let events = validate_webhook_events(meta, &request.events)?;
+    let signing_secret = format!("whsec_{}", generate_secret());
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let row = sqlx::query(
+        r#"
+        INSERT INTO webhooks (cafe_id, name, target_url, events, signing_secret, is_active, created_by)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        RETURNING hash_id, created_at, updated_at
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(&name)
+    .bind(&target_url)
+    .bind(&events)
+    .bind(&signing_secret)
+    .bind(request.is_active.unwrap_or(true))
+    .bind(auth.user_id)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| auth::map_write_error(meta, error))?;
+    let hash_id: Uuid = row
+        .try_get("hash_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let created_at: DateTime<Utc> = row
+        .try_get("created_at")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let updated_at: DateTime<Utc> = row
+        .try_get("updated_at")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    auth::insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "webhook.created",
+        "webhook",
+        Some(hash_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::CREATED,
+        "Webhook created. Copy the signing_secret now; it will not be shown again.",
+        WebhookCreated {
+            hash_id,
+            name,
+            target_url,
+            events,
+            is_active: request.is_active.unwrap_or(true),
+            signing_secret,
+            created_at,
+            updated_at,
+        },
+    ))
+}
+
+async fn update_webhook(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(webhook_id): Path<Uuid>,
+    Json(request): Json<UpdateWebhookRequest>,
+) -> Result<Response, ApiError> {
+    require_key_permission(&auth, meta)?;
+    auth::validate_payload(&request, meta)?;
+    let name = match request.name {
+        Some(raw) => Some(super::validation::trim_non_empty(meta, "name", &raw, 120)?),
+        None => None,
+    };
+    let target_url = match request.target_url {
+        Some(raw) => Some(super::workers::validate_webhook_registration_url(
+            meta, &raw,
+        )?),
+        None => None,
+    };
+    let events = match request.events {
+        Some(ref evs) => Some(validate_webhook_events(meta, evs)?),
+        None => None,
+    };
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let row = sqlx::query(
+        r#"
+        UPDATE webhooks
+        SET name = COALESCE($1, name),
+            target_url = COALESCE($2, target_url),
+            events = COALESCE($3, events),
+            is_active = COALESCE($4, is_active),
+            updated_at = NOW()
+        WHERE hash_id = $5 AND cafe_id = $6
+        RETURNING hash_id, name, target_url, events, is_active, created_at, updated_at
+        "#,
+    )
+    .bind(name)
+    .bind(target_url)
+    .bind(events)
+    .bind(request.is_active)
+    .bind(webhook_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| auth::map_write_error(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    let hook = WebhookSummary {
+        hash_id: row
+            .try_get("hash_id")
+            .map_err(|error| ApiError::internal(meta, error))?,
+        name: row
+            .try_get("name")
+            .map_err(|error| ApiError::internal(meta, error))?,
+        target_url: row
+            .try_get("target_url")
+            .map_err(|error| ApiError::internal(meta, error))?,
+        events: row
+            .try_get("events")
+            .map_err(|error| ApiError::internal(meta, error))?,
+        is_active: row
+            .try_get("is_active")
+            .map_err(|error| ApiError::internal(meta, error))?,
+        has_signing_secret: true,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|error| ApiError::internal(meta, error))?,
+        updated_at: row
+            .try_get("updated_at")
+            .map_err(|error| ApiError::internal(meta, error))?,
+    };
+    auth::insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "webhook.updated",
+        "webhook",
+        Some(webhook_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Webhook updated successfully.",
+        hook,
+    ))
+}
+
+async fn delete_webhook(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(webhook_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    require_key_permission(&auth, meta)?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let deleted = sqlx::query_scalar::<_, Uuid>(
+        "DELETE FROM webhooks WHERE hash_id = $1 AND cafe_id = $2 RETURNING hash_id",
+    )
+    .bind(webhook_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    auth::insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "webhook.deleted",
+        "webhook",
+        Some(deleted),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Webhook deleted successfully.",
+        serde_json::json!({ "hash_id": deleted }),
+    ))
+}
+
+async fn rotate_webhook_secret(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(webhook_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    require_key_permission(&auth, meta)?;
+    let signing_secret = format!("whsec_{}", generate_secret());
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let updated = sqlx::query_scalar::<_, Uuid>(
+        "UPDATE webhooks SET signing_secret = $1, updated_at = NOW() \
+         WHERE hash_id = $2 AND cafe_id = $3 RETURNING hash_id",
+    )
+    .bind(&signing_secret)
+    .bind(webhook_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    auth::insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "webhook.secret_rotated",
+        "webhook",
+        Some(updated),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Webhook signing secret rotated. Copy it now; it will not be shown again.",
+        serde_json::json!({
+            "hash_id": updated,
+            "signing_secret": signing_secret,
+        }),
+    ))
+}
+
+async fn list_webhook_deliveries(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(webhook_id): Path<Uuid>,
+    Query(query): Query<DeliveriesQuery>,
+) -> Result<Response, ApiError> {
+    require_key_permission(&auth, meta)?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 100);
+    let internal_id =
+        sqlx::query_scalar::<_, i64>("SELECT id FROM webhooks WHERE hash_id = $1 AND cafe_id = $2")
+            .bind(webhook_id)
+            .bind(auth.cafe_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?
+            .ok_or_else(|| ApiError::not_found(meta))?;
+    let rows = sqlx::query(
+        r#"
+        SELECT hash_id, outbox_event_id, event_type, status, response_status,
+               attempts, last_error, delivered_at, created_at
+        FROM webhook_deliveries
+        WHERE cafe_id = $1 AND webhook_id = $2
+        ORDER BY created_at DESC, id DESC
+        LIMIT $3
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(internal_id)
+    .bind(limit)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let deliveries: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            Ok(serde_json::json!({
+                "hash_id": row.try_get::<Uuid, _>("hash_id")?,
+                "outbox_event_id": row.try_get::<Uuid, _>("outbox_event_id")?,
+                "event_type": row.try_get::<String, _>("event_type")?,
+                "status": row.try_get::<String, _>("status")?,
+                "response_status": row.try_get::<Option<i16>, _>("response_status")?,
+                "attempts": row.try_get::<i32, _>("attempts")?,
+                "last_error": row.try_get::<Option<String>, _>("last_error")?,
+                "delivered_at": row.try_get::<Option<DateTime<Utc>>, _>("delivered_at")?,
+                "created_at": row.try_get::<DateTime<Utc>, _>("created_at")?,
+            }))
+        })
+        .collect::<Result<_, sqlx::Error>>()
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Webhook deliveries retrieved successfully.",
+        deliveries,
+    ))
+}
+
+async fn test_webhook(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(webhook_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    require_key_permission(&auth, meta)?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let exists = sqlx::query_scalar::<_, bool>(
+        "SELECT is_active FROM webhooks WHERE hash_id = $1 AND cafe_id = $2",
+    )
+    .bind(webhook_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    if !exists {
+        return Err(ApiError::conflict(meta));
+    }
+    let test_event_id = Uuid::new_v4();
+    super::workers::enqueue_outbox_event(
+        &mut transaction,
+        auth.cafe_id,
+        "webhook.test",
+        webhook_id,
+        serde_json::json!({
+            "webhook_hash_id": webhook_id,
+            "test_event_id": test_event_id,
+        }),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    state.trigger_outbox_relay();
+    Ok(success(
+        meta,
+        StatusCode::ACCEPTED,
+        "Test webhook event queued for delivery.",
+        serde_json::json!({
+            "webhook_hash_id": webhook_id,
+            "test_event_id": test_event_id,
         }),
     ))
 }

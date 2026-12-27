@@ -1,12 +1,18 @@
+use std::{convert::Infallible, time::Duration};
+
 use axum::{
     Router,
     extract::{Extension, Path, Query, State},
     http::StatusCode,
     middleware,
-    response::Response,
+    response::{
+        Response,
+        sse::{Event, KeepAlive, Sse},
+    },
     routing::{get, patch},
 };
 use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Row, Transaction};
@@ -64,6 +70,7 @@ struct MarkAllReadData {
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/api/v1/notifications", get(list_notifications))
+        .route("/api/v1/notifications/stream", get(stream_notifications))
         .route(
             "/api/v1/notifications/{notification_id}/read",
             patch(mark_notification_read),
@@ -194,6 +201,54 @@ fn page_size(limit: Option<i64>, meta: RequestMeta) -> Result<i64, ApiError> {
         )),
         None => Ok(DEFAULT_PAGE_SIZE),
     }
+}
+
+async fn stream_notifications(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    require_notification_access(&auth, meta)?;
+    let cafe_hash_id = sqlx::query_scalar::<_, Uuid>("SELECT hash_id FROM cafes WHERE id = $1")
+        .bind(auth.cafe_id)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let channel = format!("events:cafe:{cafe_hash_id}");
+    let mut pubsub = state
+        .redis
+        .get_async_pubsub()
+        .await
+        .map_err(|error| ApiError::dependency_unavailable(meta, error))?;
+    pubsub
+        .subscribe(&channel)
+        .await
+        .map_err(|error| ApiError::dependency_unavailable(meta, error))?;
+
+    let stream = async_stream_channel(pubsub);
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(20))
+            .text("keepalive"),
+    ))
+}
+
+fn async_stream_channel(
+    pubsub: redis::aio::PubSub,
+) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
+    futures_util::stream::unfold(pubsub, |mut pubsub| async move {
+        let mut msg_stream = pubsub.on_message();
+        let next = msg_stream.next().await;
+        drop(msg_stream);
+        match next {
+            Some(msg) => {
+                let text = msg.get_payload::<String>().unwrap_or_default();
+                let event = Event::default().event("cafe_event").data(text);
+                Some((Ok(event), pubsub))
+            }
+            None => None,
+        }
+    })
 }
 
 async fn mark_notification_read(

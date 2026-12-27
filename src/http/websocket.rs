@@ -90,6 +90,13 @@ fn registry() -> &'static Mutex<WsConnectionRegistry> {
     REGISTRY.get_or_init(|| Mutex::new(WsConnectionRegistry::default()))
 }
 
+pub(super) fn active_connection_count() -> usize {
+    registry()
+        .lock()
+        .map(|guard| guard.per_cafe.values().sum())
+        .unwrap_or(0)
+}
+
 fn acquire_ws_slot(
     cafe_id: i64,
     user_id: i64,
@@ -417,7 +424,11 @@ async fn handle_kitchen_socket(
                 let bytes: Result<Vec<u8>, redis::RedisError> = payload.get_payload();
                 match bytes {
                     Ok(bytes) => {
-                        if socket.send(Message::Binary(bytes.into())).await.is_err() {
+                        let msg = match String::from_utf8(bytes) {
+                            Ok(text) => Message::Text(text.into()),
+                            Err(err) => Message::Binary(err.into_bytes().into()),
+                        };
+                        if socket.send(msg).await.is_err() {
                             break;
                         }
                     }

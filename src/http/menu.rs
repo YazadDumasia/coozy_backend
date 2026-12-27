@@ -4,7 +4,7 @@ use axum::{
     http::StatusCode,
     middleware,
     response::Response,
-    routing::get,
+    routing::{get, patch, post, put},
 };
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -170,31 +170,41 @@ pub fn routes(state: AppState) -> Router<AppState> {
             get(list_categories).post(create_category),
         )
         .route(
-            "/api/v1/menu/subcategories",
-            axum::routing::post(create_subcategory),
+            "/api/v1/menu/categories/{category_id}",
+            put(update_category)
+                .patch(update_category)
+                .delete(delete_category),
         )
         .route(
-            "/api/v1/menu/categories/reorder",
-            axum::routing::put(reorder_categories),
+            "/api/v1/menu/subcategories",
+            get(list_subcategories).post(create_subcategory),
         )
+        .route(
+            "/api/v1/menu/subcategories/{subcategory_id}",
+            put(update_subcategory)
+                .patch(update_subcategory)
+                .delete(delete_subcategory),
+        )
+        .route("/api/v1/menu/categories/reorder", put(reorder_categories))
         .route("/api/v1/menu/items", get(list_items).post(create_item))
         .route(
-            "/api/v1/menu/items/reorder",
-            axum::routing::put(reorder_menu_items),
+            "/api/v1/menu/items/{item_id}",
+            get(get_item)
+                .put(update_item)
+                .patch(update_item)
+                .delete(delete_item),
         )
+        .route("/api/v1/menu/items/reorder", put(reorder_menu_items))
         .route(
             "/api/v1/menu/items/{item_id}/availability",
-            axum::routing::patch(update_item_availability),
+            patch(update_item_availability),
         )
         .route(
             "/api/v1/menu/items/{item_id}/variations/{variation_id}/availability",
-            axum::routing::patch(update_variation_availability),
+            patch(update_variation_availability),
         )
         .route("/api/v1/sold-out-board", get(list_sold_out))
-        .route(
-            "/api/v1/sold-out-board/reset-all",
-            axum::routing::post(reset_sold_out),
-        )
+        .route("/api/v1/sold-out-board/reset-all", post(reset_sold_out))
         .route_layer(middleware::from_fn_with_state(state, authenticate))
 }
 
@@ -249,7 +259,7 @@ async fn list_categories(
                 r#"
                 SELECT hash_id, name, is_active, position, created_at, updated_at
                 FROM menu_categories
-                WHERE cafe_id = $1
+                WHERE cafe_id = $1 AND is_deleted = FALSE
                 ORDER BY position ASC, name ASC
                 LIMIT $2
                 "#,
@@ -264,7 +274,7 @@ async fn list_categories(
                 r#"
                 SELECT hash_id, name, is_active, position, created_at, updated_at
                 FROM menu_categories
-                WHERE cafe_id = $1 AND lower(name) LIKE $2 ESCAPE E'\\'
+                WHERE cafe_id = $1 AND is_deleted = FALSE AND lower(name) LIKE $2 ESCAPE E'\\'
                 ORDER BY (lower(name) = $3) DESC, position ASC, name ASC
                 LIMIT $4
                 "#,
@@ -283,6 +293,7 @@ async fn list_categories(
                 SELECT hash_id, name, is_active, position, created_at, updated_at
                 FROM menu_categories
                 WHERE cafe_id = $1
+                  AND is_deleted = FALSE
                   AND (
                       lower(name) LIKE $2 ESCAPE E'\\'
                       OR lower(name) % $3
@@ -397,6 +408,305 @@ async fn create_category(
         StatusCode::CREATED,
         "Menu category created successfully.",
         category,
+    ))
+}
+
+async fn update_category(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(category_id): Path<Uuid>,
+    Json(request): Json<CategoryRequest>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, meta)?;
+    validate_payload(&request, meta)?;
+    if request.position.is_some_and(|p| p < 0) {
+        return Err(ApiError::validation(
+            meta,
+            "position must be zero or greater.",
+            "position",
+        ));
+    }
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let row = sqlx::query(
+        r#"
+        UPDATE menu_categories
+        SET name = $1,
+            position = COALESCE($2, position),
+            updated_by = $3,
+            updated_at = NOW()
+        WHERE hash_id = $4 AND cafe_id = $5 AND is_deleted = FALSE
+        RETURNING hash_id, name, is_active, position, created_at, updated_at
+        "#,
+    )
+    .bind(request.name.trim())
+    .bind(request.position)
+    .bind(auth.user_id)
+    .bind(category_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| map_menu_write_error(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "menu.category_updated",
+        "menu_category",
+        Some(category_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "menu").await;
+    let category = map_category(&row, meta)?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Menu category updated successfully.",
+        category,
+    ))
+}
+
+async fn delete_category(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(category_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, meta)?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let res = sqlx::query(
+        "UPDATE menu_categories SET is_deleted = TRUE, is_active = FALSE, updated_by = $1, updated_at = NOW() \
+         WHERE hash_id = $2 AND cafe_id = $3 AND is_deleted = FALSE",
+    )
+    .bind(auth.user_id)
+    .bind(category_id)
+    .bind(auth.cafe_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found(meta));
+    }
+    sqlx::query(
+        "INSERT INTO sync_tombstones (cafe_id, entity_type, record_hash_id) \
+         VALUES ($1, 'categories', $2) \
+         ON CONFLICT (cafe_id, entity_type, record_hash_id) DO NOTHING",
+    )
+    .bind(auth.cafe_id)
+    .bind(category_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "menu.category_deleted",
+        "menu_category",
+        Some(category_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "menu").await;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Menu category deleted successfully.",
+        Option::<()>::None,
+    ))
+}
+
+async fn list_subcategories(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Query(query): Query<MenuCategoryQuery>,
+) -> Result<Response, ApiError> {
+    require_read(&auth, meta)?;
+    let _ = query;
+    let rows = sqlx::query(
+        r#"
+        SELECT s.hash_id, s.name, c.hash_id AS category_hash_id,
+               s.is_active, s.position, s.created_at, s.updated_at
+        FROM menu_subcategories s
+        JOIN menu_categories c ON c.id = s.category_id
+        WHERE s.cafe_id = $1 AND s.is_deleted = FALSE AND c.is_deleted = FALSE
+        ORDER BY s.position ASC, s.name ASC
+        LIMIT 500
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let list = rows
+        .iter()
+        .map(|row| map_subcategory(row, meta))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Menu subcategories retrieved successfully.",
+        list,
+    ))
+}
+
+async fn update_subcategory(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(subcategory_id): Path<Uuid>,
+    Json(request): Json<SubcategoryRequest>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, meta)?;
+    validate_payload(&request, meta)?;
+    if request.position.is_some_and(|p| p < 0) {
+        return Err(ApiError::validation(
+            meta,
+            "position must be zero or greater.",
+            "position",
+        ));
+    }
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let category_id = resolve_category(
+        &mut transaction,
+        auth.cafe_id,
+        Some(request.category_hash_id),
+        meta,
+    )
+    .await?
+    .ok_or_else(|| {
+        ApiError::validation(meta, "category_hash_id is not valid.", "category_hash_id")
+    })?;
+    let row = sqlx::query(
+        r#"
+        WITH updated AS (
+            UPDATE menu_subcategories
+            SET name = $1,
+                category_id = $2,
+                position = COALESCE($3, position),
+                updated_by = $4,
+                updated_at = NOW()
+            WHERE hash_id = $5 AND cafe_id = $6 AND is_deleted = FALSE
+            RETURNING *
+        )
+        SELECT s.hash_id, s.name, c.hash_id AS category_hash_id,
+               s.is_active, s.position, s.created_at, s.updated_at
+        FROM updated s
+        JOIN menu_categories c ON c.id = s.category_id
+        "#,
+    )
+    .bind(request.name.trim())
+    .bind(category_id)
+    .bind(request.position)
+    .bind(auth.user_id)
+    .bind(subcategory_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| map_menu_write_error(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "menu.subcategory_updated",
+        "menu_subcategory",
+        Some(subcategory_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "menu").await;
+    let sub = map_subcategory(&row, meta)?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Menu subcategory updated successfully.",
+        sub,
+    ))
+}
+
+async fn delete_subcategory(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(subcategory_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, meta)?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let res = sqlx::query(
+        "UPDATE menu_subcategories SET is_deleted = TRUE, is_active = FALSE, updated_by = $1, updated_at = NOW() \
+         WHERE hash_id = $2 AND cafe_id = $3 AND is_deleted = FALSE",
+    )
+    .bind(auth.user_id)
+    .bind(subcategory_id)
+    .bind(auth.cafe_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found(meta));
+    }
+    sqlx::query(
+        "INSERT INTO sync_tombstones (cafe_id, entity_type, record_hash_id) \
+         VALUES ($1, 'menu_subcategories', $2) \
+         ON CONFLICT (cafe_id, entity_type, record_hash_id) DO NOTHING",
+    )
+    .bind(auth.cafe_id)
+    .bind(subcategory_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "menu.subcategory_deleted",
+        "menu_subcategory",
+        Some(subcategory_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "menu").await;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Menu subcategory deleted successfully.",
+        Option::<()>::None,
     ))
 }
 
@@ -712,6 +1022,7 @@ async fn list_items(
                 LEFT JOIN menu_categories c ON c.id = i.category_id
                 LEFT JOIN menu_subcategories s ON s.id = i.subcategory_id
                 WHERE i.cafe_id = $1
+                  AND i.is_deleted = FALSE
                   AND ($2::uuid IS NULL OR c.hash_id = $2)
                   AND ($3::bigint IS NULL OR i.category_id = $3)
                   AND ($4::boolean IS NULL OR i.is_today_available = $4)
@@ -740,6 +1051,7 @@ async fn list_items(
                 LEFT JOIN menu_categories c ON c.id = i.category_id
                 LEFT JOIN menu_subcategories s ON s.id = i.subcategory_id
                 WHERE i.cafe_id = $1
+                  AND i.is_deleted = FALSE
                   AND ($2::uuid IS NULL OR c.hash_id = $2)
                   AND ($3::bigint IS NULL OR i.category_id = $3)
                   AND ($4::boolean IS NULL OR i.is_today_available = $4)
@@ -772,6 +1084,7 @@ async fn list_items(
                 LEFT JOIN menu_categories c ON c.id = i.category_id
                 LEFT JOIN menu_subcategories s ON s.id = i.subcategory_id
                 WHERE i.cafe_id = $1
+                  AND i.is_deleted = FALSE
                   AND ($2::uuid IS NULL OR c.hash_id = $2)
                   AND ($3::bigint IS NULL OR i.category_id = $3)
                   AND ($4::boolean IS NULL OR i.is_today_available = $4)
@@ -961,6 +1274,232 @@ async fn create_item(
     ))
 }
 
+async fn get_item(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(item_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    require_read(&auth, meta)?;
+    let row = sqlx::query(
+        r#"
+        SELECT i.hash_id, i.name, i.description, i.food_type, i.duration,
+               c.hash_id AS category_hash_id, s.hash_id AS subcategory_hash_id,
+               i.is_today_available, i.cost_price, i.selling_price,
+               i.stock_quantity, i.quantity, i.purchase_unit,
+               i.sort_order_index, i.created_at, i.updated_at
+        FROM menu_items i
+        LEFT JOIN menu_categories c ON c.id = i.category_id
+        LEFT JOIN menu_subcategories s ON s.id = i.subcategory_id
+        WHERE i.hash_id = $1 AND i.cafe_id = $2 AND i.is_deleted = FALSE
+        "#,
+    )
+    .bind(item_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    let item = map_menu_item(&row, meta)?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Menu item retrieved successfully.",
+        item,
+    ))
+}
+
+async fn update_item(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(item_id): Path<Uuid>,
+    Json(request): Json<MenuItemRequest>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, meta)?;
+    validate_payload(&request, meta)?;
+    if let Some(food_type) = request.food_type.as_deref()
+        && !matches!(food_type, "veg" | "non-veg" | "vegan" | "egg")
+    {
+        return Err(ApiError::validation(
+            meta,
+            "food_type must be veg, non-veg, vegan, or egg.",
+            "food_type",
+        ));
+    }
+    if request.cost_price < Decimal::ZERO
+        || request.selling_price < Decimal::ZERO
+        || request
+            .stock_quantity
+            .is_some_and(|qty| qty < Decimal::ZERO)
+        || request.duration.is_some_and(|d| d < 0)
+    {
+        return Err(ApiError::validation(
+            meta,
+            "Pricing, duration, and stock fields must be zero or greater.",
+            "selling_price",
+        ));
+    }
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let category_id = resolve_category(
+        &mut transaction,
+        auth.cafe_id,
+        request.category_hash_id,
+        meta,
+    )
+    .await?;
+    let subcategory_id = resolve_subcategory(
+        &mut transaction,
+        auth.cafe_id,
+        request.subcategory_hash_id,
+        meta,
+    )
+    .await?;
+    let res = sqlx::query(
+        r#"
+        UPDATE menu_items
+        SET name = $1,
+            description = $2,
+            food_type = COALESCE($3, food_type),
+            duration = COALESCE($4, duration),
+            category_id = $5,
+            subcategory_id = $6,
+            is_today_available = COALESCE($7, is_today_available),
+            cost_price = $8,
+            selling_price = $9,
+            stock_quantity = COALESCE($10, stock_quantity),
+            quantity = COALESCE($11, quantity),
+            purchase_unit = COALESCE($12, purchase_unit),
+            updated_by = $13,
+            updated_at = NOW()
+        WHERE hash_id = $14 AND cafe_id = $15 AND is_deleted = FALSE
+        "#,
+    )
+    .bind(request.name.trim())
+    .bind(&request.description)
+    .bind(request.food_type.as_deref())
+    .bind(request.duration)
+    .bind(category_id)
+    .bind(subcategory_id)
+    .bind(request.is_today_available)
+    .bind(request.cost_price)
+    .bind(request.selling_price)
+    .bind(request.stock_quantity)
+    .bind(&request.quantity)
+    .bind(&request.purchase_unit)
+    .bind(auth.user_id)
+    .bind(item_id)
+    .bind(auth.cafe_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| map_menu_write_error(meta, error))?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found(meta));
+    }
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "menu.item_updated",
+        "menu_item",
+        Some(item_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "menu").await;
+    let row = sqlx::query(
+        r#"
+        SELECT i.hash_id, i.name, i.description, i.food_type, i.duration,
+               c.hash_id AS category_hash_id, s.hash_id AS subcategory_hash_id,
+               i.is_today_available, i.cost_price, i.selling_price,
+               i.stock_quantity, i.quantity, i.purchase_unit,
+               i.sort_order_index, i.created_at, i.updated_at
+        FROM menu_items i
+        LEFT JOIN menu_categories c ON c.id = i.category_id
+        LEFT JOIN menu_subcategories s ON s.id = i.subcategory_id
+        WHERE i.hash_id = $1 AND i.cafe_id = $2
+        "#,
+    )
+    .bind(item_id)
+    .bind(auth.cafe_id)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let item = map_menu_item(&row, meta)?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Menu item updated successfully.",
+        item,
+    ))
+}
+
+async fn delete_item(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(item_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, meta)?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let res = sqlx::query(
+        "UPDATE menu_items SET is_deleted = TRUE, is_today_available = FALSE, updated_by = $1, updated_at = NOW() \
+         WHERE hash_id = $2 AND cafe_id = $3 AND is_deleted = FALSE",
+    )
+    .bind(auth.user_id)
+    .bind(item_id)
+    .bind(auth.cafe_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found(meta));
+    }
+    sqlx::query(
+        "INSERT INTO sync_tombstones (cafe_id, entity_type, record_hash_id) \
+         VALUES ($1, 'menu_items', $2) \
+         ON CONFLICT (cafe_id, entity_type, record_hash_id) DO NOTHING",
+    )
+    .bind(auth.cafe_id)
+    .bind(item_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "menu.item_deleted",
+        "menu_item",
+        Some(item_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "menu").await;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Menu item deleted successfully.",
+        Option::<()>::None,
+    ))
+}
+
 async fn update_item_availability(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
@@ -1078,7 +1617,7 @@ async fn list_sold_out(
     require_read(&auth, meta)?;
     let items = sqlx::query_scalar::<_, Uuid>(
         "SELECT hash_id FROM menu_items \
-         WHERE cafe_id = $1 AND is_today_available = FALSE \
+         WHERE cafe_id = $1 AND is_today_available = FALSE AND is_deleted = FALSE \
          ORDER BY sort_order_index ASC",
     )
     .bind(auth.cafe_id)
@@ -1087,7 +1626,7 @@ async fn list_sold_out(
     .map_err(|error| ApiError::internal(meta, error))?;
     let variations = sqlx::query_scalar::<_, Uuid>(
         "SELECT hash_id FROM menu_item_variations \
-         WHERE cafe_id = $1 AND is_today_available = FALSE \
+         WHERE cafe_id = $1 AND is_today_available = FALSE AND is_deleted = FALSE \
          ORDER BY sort_order_index ASC",
     )
     .bind(auth.cafe_id)
@@ -1167,7 +1706,7 @@ async fn resolve_category(
         return Ok(None);
     };
     sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM menu_categories WHERE hash_id = $1 AND cafe_id = $2",
+        "SELECT id FROM menu_categories WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE",
     )
     .bind(hash_id)
     .bind(cafe_id)
@@ -1188,7 +1727,7 @@ async fn resolve_subcategory(
         return Ok(None);
     };
     sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM menu_subcategories WHERE hash_id = $1 AND cafe_id = $2",
+        "SELECT id FROM menu_subcategories WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE",
     )
     .bind(hash_id)
     .bind(cafe_id)

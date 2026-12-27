@@ -1,6 +1,9 @@
-use std::sync::OnceLock;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 use std::time::Duration;
-use std::{collections::HashSet, net::IpAddr, sync::Arc};
+use std::{collections::HashSet, net::IpAddr};
 
 use axum::{
     Json, Router,
@@ -16,7 +19,7 @@ use redis::Client as RedisClient;
 use redis::aio::ConnectionManager;
 use serde::Serialize;
 use sqlx::PgPool;
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::{Notify, OnceCell, Semaphore};
 use tokio::time::timeout;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
@@ -37,19 +40,36 @@ mod customers;
 mod financial;
 mod inventory;
 mod menu;
+mod menu_extras;
+mod mfa;
 mod notifications;
 mod operations;
 mod orders;
+mod pos_config;
 mod rate_limit;
 mod remaining;
 mod reports;
 mod search;
 mod security_alerts;
+mod shifts;
 mod sync;
 mod tables;
 mod validation;
 mod waitlist;
 mod websocket;
+pub mod workers;
+
+#[derive(Default)]
+pub(crate) struct RuntimeMetrics {
+    pub(crate) http_requests_total: AtomicU64,
+    pub(crate) http_requests_in_flight: AtomicUsize,
+    pub(crate) http_responses_2xx: AtomicU64,
+    pub(crate) http_responses_4xx: AtomicU64,
+    pub(crate) http_responses_5xx: AtomicU64,
+    pub(crate) outbox_events_published_total: AtomicU64,
+    pub(crate) outbox_events_failed_total: AtomicU64,
+    pub(crate) retention_deleted_rows_total: AtomicU64,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -68,10 +88,10 @@ pub struct AppState {
     max_in_flight_requests: usize,
     request_timeout_seconds: u64,
     sync_snapshot_row_limit: i64,
-    #[allow(dead_code)]
     max_report_days: i64,
-    #[allow(dead_code)]
     failure_log_retention_days: u32,
+    metrics: Arc<RuntimeMetrics>,
+    outbox_notify: Arc<Notify>,
 }
 
 impl AppState {
@@ -108,6 +128,8 @@ impl AppState {
             sync_snapshot_row_limit: 5_000,
             max_report_days: 730,
             failure_log_retention_days: 30,
+            metrics: Arc::new(RuntimeMetrics::default()),
+            outbox_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -136,6 +158,8 @@ impl AppState {
             sync_snapshot_row_limit: config.server.sync_snapshot_row_limit,
             max_report_days: config.server.max_report_days,
             failure_log_retention_days: config.server.failure_log_retention_days,
+            metrics: Arc::new(RuntimeMetrics::default()),
+            outbox_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -145,6 +169,30 @@ impl AppState {
 
     pub fn password_service(&self) -> &PasswordService {
         &self.passwords
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    pub fn redis(&self) -> &RedisClient {
+        &self.redis
+    }
+
+    pub fn failure_log_retention_days(&self) -> u32 {
+        self.failure_log_retention_days
+    }
+
+    pub(crate) fn metrics(&self) -> &RuntimeMetrics {
+        &self.metrics
+    }
+
+    pub(crate) fn outbox_notify(&self) -> &Notify {
+        &self.outbox_notify
+    }
+
+    pub(crate) fn trigger_outbox_relay(&self) {
+        self.outbox_notify.notify_one();
     }
 
     pub async fn initialize_rate_limiter(&self) -> Result<(), redis::RedisError> {
@@ -183,16 +231,7 @@ struct RequestActor {
     user_id: Option<i64>,
 }
 
-pub fn router(state: AppState, max_body_bytes: usize) -> Router {
-    let failure_logging_state = state.clone();
-    let rate_limit_state = state.clone();
-    let request_context_state = state.clone();
-    let concurrency_state = state.clone();
-    let allowed_origins: Vec<HeaderValue> = state
-        .cors_allowed_origins
-        .iter()
-        .filter_map(|origin| HeaderValue::from_str(origin.trim()).ok())
-        .collect();
+fn mounted_routes(state: AppState) -> Router {
     let mut protected_observability = Router::new().route("/metrics", get(metrics));
     if state.enable_docs {
         protected_observability =
@@ -207,6 +246,8 @@ pub fn router(state: AppState, max_body_bytes: usize) -> Router {
         .merge(api_keys::routes(state.clone()))
         .merge(tables::routes(state.clone()))
         .merge(menu::routes(state.clone()))
+        .merge(menu_extras::routes(state.clone()))
+        .merge(mfa::routes(state.clone()))
         .merge(customers::routes(state.clone()))
         .merge(waitlist::routes(state.clone()))
         .merge(orders::routes(state.clone()))
@@ -214,8 +255,10 @@ pub fn router(state: AppState, max_body_bytes: usize) -> Router {
         .merge(financial::routes(state.clone()))
         .merge(inventory::routes(state.clone()))
         .merge(operations::routes(state.clone()))
+        .merge(pos_config::routes(state.clone()))
         .merge(reports::routes(state.clone()))
         .merge(search::routes(state.clone()))
+        .merge(shifts::routes(state.clone()))
         .merge(sync::routes(state.clone()))
         .merge(websocket::routes(state.clone()))
         .merge(remaining::routes(state.clone()))
@@ -228,8 +271,20 @@ pub fn router(state: AppState, max_body_bytes: usize) -> Router {
             .route("/swagger-ui/app.js", get(swagger_ui_js))
             .route("/swagger-ui/style.css", get(swagger_ui_css));
     }
-    app.fallback(not_found)
-        .with_state(state)
+    app.fallback(not_found).with_state(state)
+}
+
+pub fn router(state: AppState, max_body_bytes: usize) -> Router {
+    let failure_logging_state = state.clone();
+    let rate_limit_state = state.clone();
+    let request_context_state = state.clone();
+    let concurrency_state = state.clone();
+    let allowed_origins: Vec<HeaderValue> = state
+        .cors_allowed_origins
+        .iter()
+        .filter_map(|origin| HeaderValue::from_str(origin.trim()).ok())
+        .collect();
+    mounted_routes(state)
         .layer(
             CorsLayer::new()
                 .allow_origin(AllowOrigin::list(allowed_origins))
@@ -333,7 +388,12 @@ async fn enforce_rate_limit(
     ];
     let is_sensitive_auth_route = matches!(
         path,
-        "/api/v1/auth/login" | "/api/v1/auth/refresh" | "/api/v1/auth/register"
+        "/api/v1/auth/login"
+            | "/api/v1/auth/refresh"
+            | "/api/v1/auth/register"
+            | "/api/v1/auth/signup"
+            | "/api/v1/auth/forgot-password"
+            | "/api/v1/auth/reset-password"
     );
     let policy_count = if is_sensitive_auth_route { 2 } else { 1 };
     let mut decisions = [None, None];
@@ -381,7 +441,9 @@ async fn enforce_rate_limit(
 
     let mut response = next.run(request).await;
     for (limit, decision) in decisions.into_iter().flatten() {
-        rate_limit::set_headers(response.headers_mut(), limit, decision);
+        if !should_preserve_inner_ratelimit(response.headers(), u64::from(decision.remaining)) {
+            rate_limit::set_headers(response.headers_mut(), limit, decision);
+        }
     }
     response
 }
@@ -603,12 +665,68 @@ async fn swagger_ui_css() -> impl IntoResponse {
     )
 }
 
-async fn metrics(Extension(meta): Extension<RequestMeta>) -> impl IntoResponse {
+async fn metrics(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+) -> impl IntoResponse {
     let _ = meta;
+    let m = state.metrics();
+    let pool_size = state.pool.size();
+    let pool_idle = state.pool.num_idle();
+    let ws_active = websocket::active_connection_count();
+    let body = format!(
+        "# HELP coozy_backend_up Backend process is running.\n\
+         # TYPE coozy_backend_up gauge\n\
+         coozy_backend_up 1\n\
+         # HELP coozy_schema_version Active PostgreSQL schema version expected by binary.\n\
+         # TYPE coozy_schema_version gauge\n\
+         coozy_schema_version {schema_version}\n\
+         # HELP coozy_http_requests_total Total HTTP requests processed.\n\
+         # TYPE coozy_http_requests_total counter\n\
+         coozy_http_requests_total {requests}\n\
+         # HELP coozy_http_requests_in_flight Current in-flight HTTP requests.\n\
+         # TYPE coozy_http_requests_in_flight gauge\n\
+         coozy_http_requests_in_flight {in_flight}\n\
+         # HELP coozy_http_responses_total HTTP responses grouped by status class.\n\
+         # TYPE coozy_http_responses_total counter\n\
+         coozy_http_responses_total{{class=\"2xx\"}} {r2xx}\n\
+         coozy_http_responses_total{{class=\"4xx\"}} {r4xx}\n\
+         coozy_http_responses_total{{class=\"5xx\"}} {r5xx}\n\
+         # HELP coozy_db_pool_connections PostgreSQL pool connection count.\n\
+         # TYPE coozy_db_pool_connections gauge\n\
+         coozy_db_pool_connections {pool_size}\n\
+         # HELP coozy_db_pool_idle PostgreSQL idle connection count.\n\
+         # TYPE coozy_db_pool_idle gauge\n\
+         coozy_db_pool_idle {pool_idle}\n\
+         # HELP coozy_ws_active_connections Active KDS WebSocket connections.\n\
+         # TYPE coozy_ws_active_connections gauge\n\
+         coozy_ws_active_connections {ws_active}\n\
+         # HELP coozy_outbox_events_published_total Outbox events successfully published.\n\
+         # TYPE coozy_outbox_events_published_total counter\n\
+         coozy_outbox_events_published_total {outbox_ok}\n\
+         # HELP coozy_outbox_events_failed_total Outbox publish failures recorded.\n\
+         # TYPE coozy_outbox_events_failed_total counter\n\
+         coozy_outbox_events_failed_total {outbox_err}\n\
+         # HELP coozy_retention_deleted_rows_total Rows purged by retention background worker.\n\
+         # TYPE coozy_retention_deleted_rows_total counter\n\
+         coozy_retention_deleted_rows_total {retention}\n",
+        schema_version = state.schema_version,
+        requests = m.http_requests_total.load(Ordering::Relaxed),
+        in_flight = m.http_requests_in_flight.load(Ordering::Relaxed),
+        r2xx = m.http_responses_2xx.load(Ordering::Relaxed),
+        r4xx = m.http_responses_4xx.load(Ordering::Relaxed),
+        r5xx = m.http_responses_5xx.load(Ordering::Relaxed),
+        outbox_ok = m.outbox_events_published_total.load(Ordering::Relaxed),
+        outbox_err = m.outbox_events_failed_total.load(Ordering::Relaxed),
+        retention = m.retention_deleted_rows_total.load(Ordering::Relaxed),
+    );
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        "# HELP coozy_backend_up Backend process is running.\n# TYPE coozy_backend_up gauge\ncoozy_backend_up 1\n",
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
     )
 }
 
@@ -775,6 +893,22 @@ async fn http_concurrency_and_timeout(
     if request.uri().path().starts_with("/api/v1/ws/") {
         return next.run(request).await;
     }
+    struct InFlightGuard<'a>(&'a AtomicUsize);
+    impl Drop for InFlightGuard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    state
+        .metrics
+        .http_requests_total
+        .fetch_add(1, Ordering::Relaxed);
+    state
+        .metrics
+        .http_requests_in_flight
+        .fetch_add(1, Ordering::Relaxed);
+    let _in_flight = InFlightGuard(&state.metrics.http_requests_in_flight);
+
     let meta = request
         .extensions()
         .get::<RequestMeta>()
@@ -783,10 +917,14 @@ async fn http_concurrency_and_timeout(
             transaction_id: Uuid::new_v4(),
         });
     let Ok(_permit) = http_concurrency_semaphore(state.max_in_flight_requests).try_acquire() else {
+        state
+            .metrics
+            .http_responses_5xx
+            .fetch_add(1, Ordering::Relaxed);
         return ApiError::service_unavailable(meta).into_response();
     };
     let timeout_seconds = state.request_timeout_seconds.max(1);
-    match timeout(Duration::from_secs(timeout_seconds), next.run(request)).await {
+    let response = match timeout(Duration::from_secs(timeout_seconds), next.run(request)).await {
         Ok(response) => response,
         Err(_) => {
             tracing::warn!(
@@ -796,10 +934,31 @@ async fn http_concurrency_and_timeout(
             );
             ApiError::service_unavailable(meta).into_response()
         }
+    };
+    match response.status().as_u16() {
+        200..=399 => {
+            state
+                .metrics
+                .http_responses_2xx
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        400..=499 => {
+            state
+                .metrics
+                .http_responses_4xx
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        500..=599 => {
+            state
+                .metrics
+                .http_responses_5xx
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
     }
+    response
 }
 
-#[allow(dead_code)]
 pub(super) fn should_preserve_inner_ratelimit(
     existing: &axum::http::HeaderMap,
     outer_remaining: u64,
@@ -1040,5 +1199,203 @@ mod tests {
             .expect("router should handle unauthenticated request");
 
         assert_eq!(response.status(), axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_and_conformance_invariants_hold() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/coozy")
+            .expect("test database URL should be valid");
+        let redis =
+            redis::Client::open("redis://127.0.0.1/").expect("test Redis URL should be valid");
+        let tokens = TokenService::new(
+            b"development-only-test-secret-at-least-32-bytes",
+            "coozy-test",
+            "coozy-client-test",
+            900,
+        )
+        .expect("test signing key should be valid");
+        let state = AppState::new(pool, redis, tokens, RateLimitConfig::default(), Vec::new());
+        let response = super::metrics(
+            super::State(state),
+            Extension(crate::error::RequestMeta {
+                transaction_id: Uuid::new_v4(),
+            }),
+        )
+        .await
+        .into_response();
+        let body = to_bytes(response.into_body(), 16_384)
+            .await
+            .expect("metrics response should fit in buffer");
+        let text = String::from_utf8(body.to_vec()).expect("metrics output should be UTF-8");
+        assert!(
+            text.contains("coozy_http_requests_total"),
+            "metrics endpoint must expose real request telemetry"
+        );
+        assert!(
+            text.contains("coozy_outbox_events_published_total"),
+            "metrics endpoint must expose outbox publish counter"
+        );
+        assert!(
+            text.contains("coozy_ws_active_connections"),
+            "metrics endpoint must expose WebSocket connection gauge"
+        );
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "ratelimit-remaining",
+            axum::http::HeaderValue::from_static("5"),
+        );
+        assert!(super::should_preserve_inner_ratelimit(&headers, 50));
+        assert!(!super::should_preserve_inner_ratelimit(&headers, 2));
+    }
+
+    #[tokio::test]
+    async fn full_router_mounts_all_feature_routes_and_enforces_auth_or_validation() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/coozy")
+            .expect("test database URL should be valid");
+        let redis =
+            redis::Client::open("redis://127.0.0.1/").expect("test Redis URL should be valid");
+        let tokens = TokenService::new(
+            b"development-only-test-secret-at-least-32-bytes",
+            "coozy-test",
+            "coozy-client-test",
+            900,
+        )
+        .expect("test signing key should be valid");
+        let state = AppState::new(pool, redis, tokens, RateLimitConfig::default(), Vec::new());
+        let app = super::mounted_routes(state.clone())
+            .layer(axum::middleware::from_fn(super::normalize_framework_errors))
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                super::request_context,
+            ));
+
+        let protected_gets = [
+            "/metrics",
+            "/api/v1/auth/mfa/status",
+            "/api/v1/settings/taxes",
+            "/api/v1/settings/discounts",
+            "/api/v1/settings/extra-charges",
+            "/api/v1/settings/payment-modes",
+            "/api/v1/settings/payment-methods",
+            "/api/v1/settings/app",
+            "/api/v1/admin/audit-events",
+            "/api/v1/admin/failure-logs",
+            "/api/v1/admin/webhooks",
+            "/api/v1/shifts",
+            "/api/v1/shifts/current",
+            "/api/v1/sync/conflicts",
+            "/api/v1/notifications/stream",
+            "/api/v1/combos",
+            "/api/v1/inventory/alerts",
+            "/api/v1/inventory/adjustments",
+            "/api/v1/inventory/thresholds",
+            "/api/v1/purchases/bills",
+            "/api/v1/kitchen/items",
+            "/api/v1/loyalty/leaderboard",
+            "/api/v1/attendance",
+            "/api/v1/integrations/menu",
+            "/api/v1/integrations/orders",
+            "/api/v1/integrations/inventory",
+        ];
+        for path in protected_gets {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(path)
+                        .header("x-transaction-id", Uuid::new_v4().to_string())
+                        .body(Body::empty())
+                        .expect("valid request"),
+                )
+                .await
+                .expect("router should respond");
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::UNAUTHORIZED,
+                "expected 401 on protected route {path}, got {}",
+                response.status()
+            );
+        }
+
+        for public_post in [
+            "/api/v1/auth/signup",
+            "/api/v1/auth/forgot-password",
+            "/api/v1/auth/reset-password",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(public_post)
+                        .header("content-type", "application/json")
+                        .header("x-transaction-id", Uuid::new_v4().to_string())
+                        .body(Body::from("{}"))
+                        .expect("valid request"),
+                )
+                .await
+                .expect("router should respond");
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                "expected 422 on invalid public POST {public_post}, got {}",
+                response.status()
+            );
+        }
+    }
+
+    #[test]
+    fn openapi_spec_contains_all_registered_routes_and_valid_summaries() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!("../docs/openapi.json"))
+            .expect("docs/openapi.json must be valid JSON");
+        let paths = doc["paths"]
+            .as_object()
+            .expect("OpenAPI spec must define paths object");
+        for expected_path in [
+            "/api/v1/auth/signup",
+            "/api/v1/auth/forgot-password",
+            "/api/v1/auth/reset-password",
+            "/api/v1/auth/mfa/status",
+            "/api/v1/settings/taxes",
+            "/api/v1/settings/discounts",
+            "/api/v1/settings/extra-charges",
+            "/api/v1/settings/payment-modes",
+            "/api/v1/settings/payment-methods",
+            "/api/v1/settings/app",
+            "/api/v1/admin/audit-events",
+            "/api/v1/admin/failure-logs",
+            "/api/v1/admin/webhooks",
+            "/api/v1/integrations/menu",
+            "/api/v1/integrations/orders",
+            "/api/v1/integrations/inventory",
+            "/api/v1/shifts/open",
+            "/api/v1/shifts/current",
+            "/api/v1/shifts/{shift_id}/close",
+            "/api/v1/sync/conflicts",
+            "/api/v1/sync/conflicts/{conflict_id}/resolve",
+            "/api/v1/notifications/stream",
+            "/api/v1/combos",
+            "/api/v1/inventory/alerts",
+            "/api/v1/purchases/bills",
+            "/api/v1/kitchen/items",
+            "/api/v1/loyalty/leaderboard",
+        ] {
+            let entry = paths
+                .get(expected_path)
+                .unwrap_or_else(|| panic!("missing OpenAPI path {expected_path}"));
+            let obj = entry.as_object().expect("path item must be object");
+            assert!(!obj.is_empty(), "empty operations for {expected_path}");
+            for op in obj.values() {
+                let summary = op["summary"].as_str().unwrap_or("");
+                assert!(
+                    !summary.trim().is_empty(),
+                    "missing summary for {expected_path}"
+                );
+            }
+        }
     }
 }

@@ -172,6 +172,34 @@ pub(super) fn resolve_date_range(
     Ok((from, to))
 }
 
+pub(super) fn enforce_max_report_days(
+    query: &ReportQuery,
+    max_days: i64,
+    meta: RequestMeta,
+) -> Result<(), ApiError> {
+    let max_days = max_days.max(1);
+    let (from, to) = resolve_date_range(query, meta, 30.min(max_days))?;
+    if (to - from) > Duration::days(max_days) + Duration::seconds(86_399) {
+        return Err(ApiError::validation(
+            meta,
+            "Requested date range exceeds maximum allowed report span.",
+            "from",
+        ));
+    }
+    for (raw, field) in [
+        (query.today_start.as_deref(), "today_start"),
+        (query.today_end.as_deref(), "today_end"),
+        (query.yesterday_start.as_deref(), "yesterday_start"),
+        (query.yesterday_end.as_deref(), "yesterday_end"),
+    ] {
+        if let Some(value) = raw.filter(|s| !s.trim().is_empty()) {
+            let is_end = field.ends_with("_end");
+            parse_date_bound(value, is_end, meta, field)?;
+        }
+    }
+    Ok(())
+}
+
 async fn report(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
@@ -182,13 +210,25 @@ async fn report(
     if !auth.has_permission("reports:read") {
         return Err(ApiError::forbidden(meta));
     }
+    enforce_max_report_days(&query, state.max_report_days, meta)?;
     let data = match report_name.as_str() {
         "top-selling-items" => top_selling_items_report(&state.pool, &auth, &query, meta).await?,
         "demand-insights" => demand_insights_report(&state.pool, &auth, &query, meta).await?,
-        other => match analytics::handle_report(&state.pool, &auth, other, &query, meta).await? {
-            Some(val) => val,
-            None => return Err(ApiError::not_found(meta)),
-        },
+        other => {
+            match analytics::handle_report(
+                &state.pool,
+                &auth,
+                other,
+                &query,
+                state.max_report_days,
+                meta,
+            )
+            .await?
+            {
+                Some(val) => val,
+                None => return Err(ApiError::not_found(meta)),
+            }
+        }
     };
     Ok(success(
         meta,
@@ -832,6 +872,12 @@ async fn drill_down(
     if !auth.has_permission("reports:read") {
         return Err(ApiError::forbidden(meta));
     }
+    let span_query = ReportQuery {
+        from: query.from.clone(),
+        to: query.to.clone(),
+        ..Default::default()
+    };
+    enforce_max_report_days(&span_query, state.max_report_days, meta)?;
     let data = drill_down::handle_drill_down(&state.pool, &auth, &drill_down_name, &query, meta)
         .await?
         .ok_or_else(|| ApiError::not_found(meta))?;
@@ -890,6 +936,14 @@ mod tests {
             ..Default::default()
         };
         assert!(resolve_date_range(&query, test_meta(), 30).is_err());
+
+        let over = ReportQuery {
+            from: Some("01-01-2024".to_owned()),
+            to: Some("01-06-2025".to_owned()),
+            ..Default::default()
+        };
+        assert!(enforce_max_report_days(&over, 366, test_meta()).is_err());
+        assert!(enforce_max_report_days(&valid, 366, test_meta()).is_ok());
     }
 
     #[test]

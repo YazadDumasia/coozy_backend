@@ -5,15 +5,15 @@ Production-oriented Rust backend for Coozy The Cafe. It uses Axum, Tokio, Postgr
 ## Features
 
 - Rust-managed PostgreSQL migrations and idempotent role/permission seeders
-- Tenant-scoped authentication, sessions, refresh-token rotation, and RBAC
-- Hashed API keys with scopes, expiry, rotation, revocation, and per-key rate limits
-- Tables, menu, customers, reservations, waitlist, orders, and KDS
+- Tenant-scoped authentication, self-service workspace signup (`/api/v1/auth/signup`), password reset (`/api/v1/auth/forgot-password`, `/reset-password`), TOTP MFA + recovery codes (`/api/v1/auth/mfa/*`), sessions, refresh-token rotation, and RBAC
+- Hashed API keys with scopes, expiry, rotation, revocation, per-key rate limits, `/api/v1/integrations/*` endpoints, and HMAC-SHA256 signed HTTPS webhooks (`/api/v1/admin/webhooks/*`) with SSRF protection
+- Tables, menu, item variations, reviews, combos, BOM recipes, customers, loyalty points/leaderboard, reservations (with table double-booking guards), and waitlist
 - Tiered PostgreSQL smart search (`pg_trgm`, `btree_gin`, `'simple'` `tsvector`) and RBAC-filtered typeahead suggestions (`/api/v1/search/suggestions`)
-- Decimal checkout calculation, split-bill preview, invoices, tenders, cursor-paginated invoice feed, trigger-maintained daily invoice summaries, and duplicate-settlement protection
-- Inventory, adjustments, waste, shelf counts, purchases, and reorder suggestions
-- Attendance, leave requests, expenditures, recipes, combos, synchronization, 21 BI reports + AI demand insights, and 9 bounded ledger drill-downs
-- KDS WebSocket distribution through Redis with single-use tickets (`POST /api/v1/ws/kitchen/ticket`)
-- Liveness/readiness probes, transaction IDs, typed errors, Swagger UI, OpenAPI 3.1.0 spec, Postman collection, and metrics
+- Decimal checkout calculation (with default cafe taxes/discounts), split-bill preview, invoices, tenders, cash/change handling, partial refunds, POS cash drawer shifts (`/api/v1/shifts/*`), cursor-paginated invoice feed, trigger-maintained daily invoice summaries, and duplicate-settlement protection
+- Inventory, adjustments, waste, shelf counts, stock thresholds/alerts, multi-line purchase bills (`/api/v1/purchases/bills`), weighted-average costing, and reorder suggestions
+- Attendance, leave requests, expenditures, recipes, combos, bi-directional incremental synchronization with conflict tracking (`/api/v1/sync/*`), 21 BI reports + AI demand insights, and 9 bounded ledger drill-downs
+- Real-time KDS WebSocket + Redis Pub/Sub (`kds:cafe:{cafe_hash_id}`), Server-Sent Events (`/api/v1/notifications/stream`), transactional `outbox_events` relay, background `sync_queue` drainer, and hourly retention cleanup
+- Liveness/readiness probes, transaction IDs, typed errors, Swagger UI, OpenAPI 3.1.0 spec, Postman collection, and Prometheus `/metrics`
 - Redis-backed per-IP, auth-route, authenticated-user, heavy-route, and API-key rate limits plus HTTP concurrency/timeout guards
 - Deduplicated `SECURITY_RED_ALERT` logging, `audit_events`, and owner/admin `security_red_alert` notifications on token reuse or flood spikes
 - Cafe-scoped, durable in-app notifications with role-based inbox access
@@ -153,7 +153,7 @@ X-Idempotency-Key: <uuidv4>
 
 API timestamps use RFC 3339/ISO 8601 with an explicit UTC offset (for example, `2026-12-21T15:45:00Z`). The backend stores timestamp instants in PostgreSQL `TIMESTAMPTZ` and returns them in UTC. General calendar-only values use `YYYY-MM-DD`, while daily invoice feed/summary keys (`max_day_key`, `day_keys`), daily report period keys, and date bounds (`from`, `to` on `/api/v1/reports/*` and `/api/v1/void-refund-logs`, which also accept RFC 3339) use `DD-MM-YYYY` (UTC); send no localized display formats or timezone-less datetimes. This matches Flutter's `DateUtil.currentTimestamp`, which calls `toUtc().toIso8601String()`.
 
-All HTTP 4xx/5xx responses are recorded in `api_failure_logs` with transaction ID, cafe/user IDs when authenticated, method, path (without query string), status, stable error code, and timestamp. Request/response bodies, credentials, tokens, and query parameters are deliberately excluded. If no database connection is immediately available or the log write exceeds 250 ms, the failure is still returned and the logging failure is emitted to tracing. Logs currently have no automatic retention; set and document a retention policy before production.
+All HTTP 4xx/5xx responses are recorded in `api_failure_logs` with transaction ID, cafe/user IDs when authenticated, method, path (without query string), status, stable error code, and timestamp (viewable via `GET /api/v1/admin/failure-logs`). Request/response bodies, credentials, tokens, and query parameters are deliberately excluded. If no database connection is immediately available or the log write exceeds 250 ms, the failure is still returned and the logging failure is emitted to tracing. The hourly retention background worker automatically prunes expired failure logs according to `server.failure_log_retention_days` (default 30 days).
 
 ## Search, caching, and list ordering
 
@@ -199,7 +199,9 @@ The tenant is taken from the authenticated user's token; the client-supplied `ca
 
 Order `CREATE` mutations carry a complete aggregate with stable public UUID references and an idempotency key. The server resolves menu prices and calculates totals from canonical data. Order deletion is soft-deleted on the server and conflicts if an invoice already exists. Order `UPDATE` mutations are returned as conflicts until an explicit safe update workflow is implemented. Invoice `CREATE` mutations carry the stable order/invoice IDs, checkout adjustments, and tenders; totals are recomputed server-side and invoice application is idempotent. Invoice updates/deletes and unsupported generic mutations are reported as item failures rather than acknowledged as successful.
 
-Uploads are stored durably in `sync_queue` with device, batch, chunk, and mutation identity, then applied to canonical order/invoice tables before being acknowledged. Other generic mutation types remain unsupported. `GET /api/v1/sync/snapshot` returns camelCase JSON arrays for `table_info`, `categories`, `subcategories`, `menu_items`, `menu_item_variations`, `customers`, `inventory`, `orders`, `order_items`, `invoices`, `invoice_items`, `payment_methods`, `payment_modes`, and `waitlist` (bounded per table by `server.sync_snapshot_row_limit`, default `5000` or `2000` in `low-resource`), alongside `truncated` and `counts`.
+`GET /api/v1/sync/snapshot` returns camelCase JSON arrays across 32 tenant tables (`table_info`, `categories`, `subcategories`, `menu_items`, `menu_item_variations`, `customers`, `inventory`, `orders`, `order_items`, `invoices`, `invoice_items`, `payment_methods`, `payment_modes`, `waitlist`, `reservations`, `employees`, `attendance`, `leaves`, `expenditure_categories`, `expenditures`, `recipes`, `menu_recipes`, `combos`, `combo_items`, `taxes`, `discounts`, `extra_charges`, `stock_thresholds`, `stock_alerts`, `customer_loyalty`, `business_profiles`, and `app_settings`) bounded per table by `server.sync_snapshot_row_limit`, alongside `truncated` and `counts`.
+
+Incremental `GET /api/v1/sync/pull` queries changed database rows (both REST mutations and sync writes) using composite `(updated_at, id)` watermarks persisted per device/entity in `sync_cursors`, plus `sync_tombstones` and `has_more` pagination. Generic offline mutations (`categories`, `subcategories`, `menu_items`, `menu_item_variations`, `table_info`, `customers`, `inventory`, `waitlist`, `reservations`, `combos`, `taxes`, `discounts`, `extra_charges`, `payment_modes`, `app_settings`, `employees`, `expenditures`, `orders`, `invoices`) validate optimistic timestamps, record stale updates into `sync_conflicts` (`GET /api/v1/sync/conflicts` and `POST /api/v1/sync/conflicts/{conflict_id}/resolve`), and invalidate Redis read caches automatically. `POST /api/v1/sync/push` queues offline batches into `sync_queue` for draining by the background sync worker.
 
 ## Notifications
 
@@ -291,23 +293,19 @@ Representative route groups:
 
 | Area | Routes |
 |---|---|
-| Authentication | `/api/v1/auth/*` |
-| Users and RBAC | `/api/v1/admin/users/*`, `/api/v1/admin/roles/*`, `/api/v1/admin/permissions` |
-| API keys | `/api/v1/admin/api-keys/*`, `/api/v1/integrations/ping` |
-| Tables | `/api/v1/tables/*` |
-| Menu | `/api/v1/menu/*`, `/api/v1/sold-out-board/*` |
-| Customers and reservations | `/api/v1/customers/*`, `/api/v1/reservations/*` |
-| Waitlist | `/api/v1/waitlist/*` |
-| Orders and KDS | `/api/v1/orders/*`, `/api/v1/kitchen/*`, `/api/v1/ws/kitchen/ticket`, `/api/v1/ws/kitchen` |
-| Notifications | `/api/v1/notifications`, `/api/v1/notifications/{id}/read`, `/api/v1/notifications/read-all` |
-| Financial | `/api/v1/checkout/*`, `GET/POST /api/v1/invoices`, `GET /api/v1/invoices/daily-summaries`, `/api/v1/invoices/{invoice_id}`, `/api/v1/void-refund-logs/*` |
-| Inventory | `/api/v1/inventory/*`, `/api/v1/purchases/*` |
-| Operations | `/api/v1/staff/*`, `/api/v1/attendance/*`, `/api/v1/staff/leaves/*`, `/api/v1/expenditures/*` |
-| Recipes and combos | `/api/v1/recipes/*`, `/api/v1/combos/reorder` |
-| Reports and drill-downs | `/api/v1/reports/{report_name}` (21 dimensions + `demand-insights`), `/api/v1/reports/drill-down/{drill_down_name}` (9 bounded ledgers) |
-| Search suggestions | `/api/v1/search/suggestions` |
-| Synchronization | `/api/v1/sync/*` |
-| Settings | `/api/v1/settings/*` |
+| Authentication & MFA | `/api/v1/auth/{login,refresh,signup,forgot-password,reset-password,register,change-password,logout,sessions}`, `/api/v1/auth/mfa/*` |
+| Users, RBAC & Audit Logs | `/api/v1/admin/users/*`, `/api/v1/admin/roles/*`, `/api/v1/admin/permissions`, `/api/v1/admin/audit-events`, `/api/v1/admin/failure-logs` |
+| API Keys, Webhooks & Integrations | `/api/v1/admin/api-keys/*`, `/api/v1/admin/webhooks/*`, `/api/v1/integrations/{ping,menu,orders,inventory}` |
+| Tables & Waitlist | `/api/v1/tables/*`, `/api/v1/waitlist/*` |
+| Menu, Extras & Combos | `/api/v1/menu/*`, `/api/v1/combos/*`, `/api/v1/sold-out-board/*` |
+| Customers, Loyalty & Reservations | `/api/v1/customers/*`, `/api/v1/loyalty/leaderboard`, `/api/v1/reservations/*` |
+| Orders, KDS & Notifications | `/api/v1/orders/*`, `/api/v1/kitchen/*`, `/api/v1/ws/kitchen/*`, `/api/v1/notifications/*` (incl. `/stream` SSE) |
+| Financial & POS Shifts | `/api/v1/checkout/*`, `/api/v1/invoices/*`, `/api/v1/void-refund-logs`, `/api/v1/shifts/*` |
+| Inventory & Purchases | `/api/v1/inventory/*`, `/api/v1/purchases/*` (incl. `/bills`) |
+| Staff Operations & Recipes | `/api/v1/staff/*`, `/api/v1/attendance/*`, `/api/v1/expenditures/*`, `/api/v1/recipes/*` |
+| Reports & Drill-Downs | `/api/v1/reports/{report_name}` (21 dimensions + `demand-insights`), `/api/v1/reports/drill-down/{drill_down_name}` (9 bounded ledgers) |
+| Search & Sync | `/api/v1/search/suggestions`, `/api/v1/sync/{snapshot,pull,push,batch-mutations,orders/batch,invoices/batch,conflicts}` |
+| POS Configuration & Settings | `/api/v1/settings/{profile,business-profile,app,taxes,discounts,extra-charges,payment-modes,payment-methods}` |
 
 ## Project structure
 
@@ -331,7 +329,7 @@ src/
 │   ├── migrations/
 │   │   ├── mod.rs
 │   │   ├── runner.rs
-│   │   └── v001_initial_schema.rs .. v013_smart_search_indexes.rs
+│   │   └── v001_initial_schema.rs .. v014_platform_completeness.rs
 │   ├── mod.rs
 │   ├── pool.rs
 │   └── seeders.rs
@@ -347,9 +345,12 @@ src/
 │   ├── financial.rs
 │   ├── inventory.rs
 │   ├── menu.rs
+│   ├── menu_extras.rs
+│   ├── mfa.rs
 │   ├── notifications.rs
 │   ├── operations.rs
 │   ├── orders.rs
+│   ├── pos_config.rs
 │   ├── rate_limit.rs
 │   ├── remaining.rs
 │   ├── reports/
@@ -359,11 +360,13 @@ src/
 │   ├── reports.rs
 │   ├── search.rs
 │   ├── security_alerts.rs
+│   ├── shifts.rs
 │   ├── sync.rs
 │   ├── tables.rs
 │   ├── validation.rs
 │   ├── waitlist.rs
-│   └── websocket.rs
+│   ├── websocket.rs
+│   └── workers.rs
 ├── http.rs
 ├── lib.rs
 ├── main.rs
@@ -381,9 +384,9 @@ tests/
 - Use HTTPS and a secret manager in deployed environments.
 - Restrict CORS origins instead of relying on the local-development origins.
 - Prefer `POST /api/v1/ws/kitchen/ticket` + `?ticket=<ticket>` for the KDS WebSocket; `?token=<JWT>` remains only as a deprecated compatibility fallback.
-- HTTP requests enforce a `512`-permit concurrency cap and `30s` timeout, plus stricter rate limits on `/api/v1/auth/{login,refresh,register}` and heavy `/api/v1/{reports,sync}/*` endpoints.
+- HTTP requests enforce a `512`-permit concurrency cap and `30s` timeout, plus stricter rate limits on `/api/v1/auth/{login,refresh,register,signup,forgot-password,reset-password}` and heavy `/api/v1/{reports,sync}/*` endpoints.
 - Refresh-token reuse, blacklisted session attempts, and rate-limit spikes trigger Redis-deduplicated `SECURITY_RED_ALERT` logs, `audit_events`, and `security_red_alert` inbox notifications for active `Owner`/`Admin`/`SuperUser` accounts.
-- PostgreSQL remains the source of truth for authentication sessions and financial records (schema v11 adds partial and covering indexes for analytics, drill-downs, and sync; schema v12 adds `daily_invoice_summaries` with trigger maintenance and `idx_invoices_feed_cursor`; schema v13 adds `pg_trgm` + `btree_gin` composite search indexes).
+- PostgreSQL remains the source of truth for authentication sessions and financial records (v11: analytics/sync indexes; v12: `daily_invoice_summaries` triggers & cursor index; v13: `pg_trgm` + `btree_gin` search indexes; v14: `pos_shifts`, `cash_drawer_movements`, `webhooks`, `webhook_deliveries`, `user_mfa`, `password_reset_tokens`, soft-delete partial indexes, and `sync_cursors.last_synced_id`).
 
 ## Testing
 

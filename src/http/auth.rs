@@ -12,6 +12,7 @@ use axum::{
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
 use validator::{Validate, ValidationErrors};
@@ -21,7 +22,7 @@ use super::security_alerts::{RedAlertEvent, emit_red_alert};
 use super::{AppState, success};
 use crate::{
     error::{ApiError, FieldError, RequestMeta},
-    security::{generate_refresh_token, hash_password, hash_refresh_token},
+    security::{generate_refresh_token, hash_refresh_token},
 };
 
 const REFRESH_TOKEN_TTL_DAYS: i64 = 7;
@@ -69,6 +70,59 @@ struct LoginRequest {
     cafe_hash_id: Option<Uuid>,
     #[validate(length(max = 200))]
     device_name: Option<String>,
+    #[serde(default)]
+    #[validate(length(max = 12))]
+    totp_code: Option<String>,
+    #[serde(default)]
+    #[validate(length(max = 32))]
+    recovery_code: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+struct SignupRequest {
+    #[validate(length(min = 1, max = 200))]
+    cafe_name: String,
+    #[validate(length(min = 1, max = 100))]
+    first_name: String,
+    #[validate(length(min = 1, max = 100))]
+    last_name: String,
+    #[validate(length(min = 3, max = 100))]
+    username: String,
+    #[validate(email, length(max = 255))]
+    email: String,
+    #[validate(length(max = 30))]
+    phone_number: Option<String>,
+    #[validate(length(min = 1, max = 10))]
+    #[serde(default = "default_iso_code")]
+    iso_code: String,
+    #[validate(length(min = 12, max = 128))]
+    password: String,
+    #[validate(length(max = 200))]
+    device_name: Option<String>,
+    #[validate(length(max = 100))]
+    city: Option<String>,
+    #[validate(length(max = 100))]
+    state: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+struct ForgotPasswordRequest {
+    #[validate(email, length(max = 255))]
+    email: String,
+    cafe_hash_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+struct ResetPasswordRequest {
+    #[validate(length(min = 16, max = 256))]
+    token: String,
+    #[validate(length(min = 12, max = 128))]
+    new_password: String,
+    #[validate(length(min = 12, max = 128))]
+    confirm_password: String,
 }
 
 #[derive(Debug, Deserialize, Validate)]
@@ -163,10 +217,23 @@ struct SessionData {
     current: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct SignupData {
+    cafe_hash_id: Uuid,
+    cafe_name: String,
+    access_token: String,
+    refresh_token: String,
+    expires_in: u64,
+    user: UserData,
+}
+
 pub fn routes(state: AppState) -> Router<AppState> {
     let public = Router::new()
         .route("/api/v1/auth/login", post(login))
-        .route("/api/v1/auth/refresh", post(refresh));
+        .route("/api/v1/auth/refresh", post(refresh))
+        .route("/api/v1/auth/signup", post(signup))
+        .route("/api/v1/auth/forgot-password", post(forgot_password))
+        .route("/api/v1/auth/reset-password", post(reset_password));
 
     let protected = Router::new()
         .route("/api/v1/auth/register", post(register))
@@ -284,6 +351,14 @@ async fn login(
         .begin()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    super::mfa::verify_user_mfa_challenge_tx(
+        &mut transaction,
+        user_id,
+        request.totp_code.as_deref(),
+        request.recovery_code.as_deref(),
+        meta,
+    )
+    .await?;
     let session_hash_id = sqlx::query_scalar::<_, Uuid>(
         r#"
         INSERT INTO auth_sessions
@@ -548,8 +623,11 @@ pub(super) async fn register(
         ));
     }
 
-    let encoded_password =
-        hash_password(&request.password).map_err(|error| ApiError::internal(meta, error))?;
+    let encoded_password = state
+        .password_service()
+        .hash_password_async(request.password.clone())
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
     let mut transaction = state
         .pool
         .begin()
@@ -657,6 +735,444 @@ pub(super) async fn register(
         StatusCode::CREATED,
         "User registered successfully.",
         data,
+    ))
+}
+
+async fn signup(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Json(request): Json<SignupRequest>,
+) -> Result<Response, ApiError> {
+    validate_payload(&request, meta)?;
+    let cafe_name = super::validation::trim_non_empty(meta, "cafe_name", &request.cafe_name, 200)?;
+    let first_name =
+        super::validation::trim_non_empty(meta, "first_name", &request.first_name, 100)?;
+    let last_name = super::validation::trim_non_empty(meta, "last_name", &request.last_name, 100)?;
+    let username = super::validation::trim_non_empty(meta, "username", &request.username, 100)?;
+    if !username
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(ApiError::validation(
+            meta,
+            "username may contain only ASCII letters, digits, '.', '_' or '-'.",
+            "username",
+        ));
+    }
+    let email = request.email.trim().to_ascii_lowercase();
+    let encoded_password = state
+        .password_service()
+        .hash_password_async(request.password.clone())
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let role_id =
+        sqlx::query_scalar::<_, i64>("SELECT id FROM roles WHERE LOWER(name) = 'owner' LIMIT 1")
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?
+            .ok_or_else(|| ApiError::internal(meta, "owner role missing from roles table"))?;
+
+    let cafe_row = sqlx::query("INSERT INTO cafes (name) VALUES ($1) RETURNING id, hash_id")
+        .bind(&cafe_name)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let cafe_id: i64 = cafe_row
+        .try_get("id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let cafe_hash_id: Uuid = cafe_row
+        .try_get("hash_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO business_profiles (cafe_id, cafe_name, city, state, phone)
+        VALUES ($1, $2, $3, $4, $5)
+        "#,
+    )
+    .bind(cafe_id)
+    .bind(&cafe_name)
+    .bind(request.city.as_deref().map(str::trim))
+    .bind(request.state.as_deref().map(str::trim))
+    .bind(request.phone_number.as_deref().map(str::trim))
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    for default_mode in ["Cash", "Card", "UPI"] {
+        sqlx::query(
+            "INSERT INTO payment_modes (cafe_id, payment_method_name, is_enabled) VALUES ($1, $2, TRUE)",
+        )
+        .bind(cafe_id)
+        .bind(default_mode)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    }
+
+    let user_row = sqlx::query(
+        r#"
+        INSERT INTO user_logins
+            (cafe_id, first_name, last_name, username, email, phone_number,
+             iso_code, password_hash, role_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        RETURNING id, hash_id
+        "#,
+    )
+    .bind(cafe_id)
+    .bind(&first_name)
+    .bind(&last_name)
+    .bind(&username)
+    .bind(&email)
+    .bind(request.phone_number.as_deref().map(str::trim))
+    .bind(request.iso_code.trim())
+    .bind(encoded_password)
+    .bind(role_id)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| map_write_error(meta, error))?;
+    let user_id: i64 = user_row
+        .try_get("id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let user_hash_id: Uuid = user_row
+        .try_get("hash_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+
+    sqlx::query("INSERT INTO user_roles (user_id, role_id) VALUES ($1, $2)")
+        .bind(user_id)
+        .bind(role_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    sqlx::query("INSERT INTO user_profiles (user_id) VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(user_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+
+    let refresh_token = generate_refresh_token();
+    let token_family = Uuid::new_v4();
+    let expires_at = Utc::now() + Duration::days(REFRESH_TOKEN_TTL_DAYS);
+    let session_hash_id = sqlx::query_scalar::<_, Uuid>(
+        r#"
+        INSERT INTO auth_sessions
+            (user_id, token_family, refresh_token_hash, device_name, expires_at)
+        VALUES ($1, $2, $3, $4, $5)
+        RETURNING hash_id
+        "#,
+    )
+    .bind(user_id)
+    .bind(token_family)
+    .bind(hash_refresh_token(&refresh_token).as_slice())
+    .bind(&request.device_name)
+    .bind(expires_at)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    let permission_rows = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT p.name
+        FROM role_permissions rp
+        JOIN permissions p ON p.id = rp.permission_id
+        WHERE rp.role_id = $1
+        ORDER BY p.name
+        "#,
+    )
+    .bind(role_id)
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    insert_audit_event(
+        &mut transaction,
+        cafe_id,
+        Some(user_id),
+        "auth.signup",
+        "cafe",
+        Some(cafe_hash_id),
+        meta,
+    )
+    .await?;
+    let (access_token, expires_in) = state
+        .token_service()
+        .issue_access_token(user_hash_id, cafe_hash_id, session_hash_id)
+        .map_err(|error| ApiError::internal(meta, error))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+
+    Ok(success(
+        meta,
+        StatusCode::CREATED,
+        "Workspace and owner account created successfully.",
+        SignupData {
+            cafe_hash_id,
+            cafe_name,
+            access_token,
+            refresh_token,
+            expires_in,
+            user: UserData {
+                hash_id: user_hash_id,
+                first_name,
+                last_name,
+                username,
+                email,
+                role: RoleData {
+                    id: role_id,
+                    name: "Owner".to_owned(),
+                    permissions: permission_rows,
+                },
+            },
+        },
+    ))
+}
+
+async fn forgot_password(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Json(request): Json<ForgotPasswordRequest>,
+) -> Result<Response, ApiError> {
+    validate_payload(&request, meta)?;
+    let email = request.email.trim().to_ascii_lowercase();
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let rows = sqlx::query(
+        r#"
+        SELECT ul.id AS user_id, ul.hash_id AS user_hash_id, ul.cafe_id
+        FROM user_logins ul
+        JOIN cafes c ON c.id = ul.cafe_id
+        WHERE LOWER(ul.email) = $1
+          AND ul.is_active = TRUE
+          AND c.is_active = TRUE
+          AND ($2::uuid IS NULL OR c.hash_id = $2)
+        LIMIT 2
+        "#,
+    )
+    .bind(&email)
+    .bind(request.cafe_hash_id)
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    if rows.len() == 1 {
+        let row = &rows[0];
+        let user_id: i64 = row
+            .try_get("user_id")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        let user_hash_id: Uuid = row
+            .try_get("user_hash_id")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        let cafe_id: i64 = row
+            .try_get("cafe_id")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        sqlx::query(
+            "UPDATE password_reset_tokens SET consumed_at = NOW() \
+             WHERE user_id = $1 AND consumed_at IS NULL",
+        )
+        .bind(user_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+        let raw_token = generate_refresh_token();
+        let token_hash = Sha256::digest(raw_token.as_bytes());
+        let expires_at = Utc::now() + Duration::minutes(15);
+        let reset_hash_id = sqlx::query_scalar::<_, Uuid>(
+            r#"
+            INSERT INTO password_reset_tokens (cafe_id, user_id, token_hash, expires_at)
+            VALUES ($1, $2, $3, $4)
+            RETURNING hash_id
+            "#,
+        )
+        .bind(cafe_id)
+        .bind(user_id)
+        .bind(token_hash.as_slice())
+        .bind(expires_at)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+
+        super::workers::enqueue_outbox_event(
+            &mut transaction,
+            cafe_id,
+            "auth.password_reset_requested",
+            reset_hash_id,
+            json!({
+                "user_hash_id": user_hash_id,
+                "email": email,
+                "expires_at": expires_at,
+            }),
+            meta,
+        )
+        .await?;
+        insert_audit_event(
+            &mut transaction,
+            cafe_id,
+            Some(user_id),
+            "auth.password_reset_requested",
+            "password_reset_token",
+            Some(reset_hash_id),
+            meta,
+        )
+        .await?;
+        transaction
+            .commit()
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+        state.trigger_outbox_relay();
+    } else {
+        transaction
+            .commit()
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+    }
+
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "If a matching active account exists, password reset instructions have been queued.",
+        serde_json::json!({ "accepted": true }),
+    ))
+}
+
+async fn reset_password(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Json(request): Json<ResetPasswordRequest>,
+) -> Result<Response, ApiError> {
+    validate_payload(&request, meta)?;
+    if request.new_password != request.confirm_password {
+        return Err(ApiError::validation(
+            meta,
+            "New password and confirmation do not match.",
+            "confirm_password",
+        ));
+    }
+    let token = request.token.trim();
+    if token.is_empty() {
+        return Err(ApiError::validation(meta, "token is required.", "token"));
+    }
+    let token_hash = Sha256::digest(token.as_bytes());
+    let encoded_new_password = state
+        .password_service()
+        .hash_password_async(request.new_password.clone())
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let row = sqlx::query(
+        r#"
+        SELECT prt.id, prt.cafe_id, prt.user_id, prt.expires_at, prt.consumed_at,
+               ul.hash_id AS user_hash_id, ul.password_hash
+        FROM password_reset_tokens prt
+        JOIN user_logins ul ON ul.id = prt.user_id
+        WHERE prt.token_hash = $1 AND ul.is_active = TRUE
+        FOR UPDATE OF prt
+        "#,
+    )
+    .bind(token_hash.as_slice())
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::validation(meta, "Reset token is invalid or expired.", "token"))?;
+
+    let expires_at: DateTime<Utc> = row
+        .try_get("expires_at")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let consumed_at: Option<DateTime<Utc>> = row
+        .try_get("consumed_at")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    if consumed_at.is_some() || expires_at <= Utc::now() {
+        return Err(ApiError::validation(
+            meta,
+            "Reset token is invalid or expired.",
+            "token",
+        ));
+    }
+    let existing_hash: String = row
+        .try_get("password_hash")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    if state
+        .password_service()
+        .verify_password_async(request.new_password.clone(), existing_hash)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?
+    {
+        return Err(ApiError::validation(
+            meta,
+            "New password must not reuse your current password.",
+            "new_password",
+        ));
+    }
+    let token_id: i64 = row
+        .try_get("id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let cafe_id: i64 = row
+        .try_get("cafe_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let user_id: i64 = row
+        .try_get("user_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let user_hash_id: Uuid = row
+        .try_get("user_hash_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+
+    sqlx::query(
+        "UPDATE user_logins SET password_hash = $1, updated_at = NOW() WHERE id = $2 AND cafe_id = $3",
+    )
+    .bind(encoded_new_password)
+    .bind(user_id)
+    .bind(cafe_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    sqlx::query("UPDATE password_reset_tokens SET consumed_at = NOW() WHERE id = $1")
+        .bind(token_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    sqlx::query(
+        "UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    insert_audit_event(
+        &mut transaction,
+        cafe_id,
+        Some(user_id),
+        "auth.password_reset",
+        "user",
+        Some(user_hash_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    blacklist_user_before(&state, user_hash_id, Utc::now().timestamp()).await;
+
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Password has been reset successfully. Please sign in with your new password.",
+        Option::<()>::None,
     ))
 }
 
@@ -1043,11 +1559,7 @@ pub(super) async fn authenticate(
         cafe_id,
         user_id: Some(user_id),
     });
-    rate_limit::set_headers(
-        response.headers_mut(),
-        state.rate_limit.per_user_per_minute,
-        decision,
-    );
+    rate_limit::set_headers(response.headers_mut(), effective_limit, decision);
     response
 }
 
@@ -1104,6 +1616,43 @@ async fn load_roles(
     .await
     .map_err(|error| ApiError::internal(meta, error))?;
     Ok(roles.into_iter().collect())
+}
+
+pub(super) async fn load_context_for_user_id(
+    state: &AppState,
+    cafe_id: i64,
+    user_id: i64,
+    meta: RequestMeta,
+) -> Result<Option<AuthContext>, ApiError> {
+    let row = sqlx::query(
+        r#"
+        SELECT ul.hash_id
+        FROM user_logins ul
+        JOIN cafes c ON c.id = ul.cafe_id
+        WHERE ul.id = $1 AND ul.cafe_id = $2 AND ul.is_active = TRUE AND c.is_active = TRUE
+        "#,
+    )
+    .bind(user_id)
+    .bind(cafe_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let user_hash_id: Uuid = row
+        .try_get("hash_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let permissions = load_permissions(state, user_id, meta).await?;
+    let roles = load_roles(state, user_id, meta).await?;
+    Ok(Some(AuthContext {
+        user_id,
+        cafe_id,
+        user_hash_id,
+        session_hash_id: Uuid::nil(),
+        roles,
+        permissions: permissions.into_iter().collect(),
+    }))
 }
 
 pub(super) fn validate_payload<T: Validate>(value: &T, meta: RequestMeta) -> Result<(), ApiError> {

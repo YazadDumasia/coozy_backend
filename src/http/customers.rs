@@ -4,9 +4,10 @@ use axum::{
     http::StatusCode,
     middleware,
     response::Response,
-    routing::{get, patch},
+    routing::{get, patch, post, put},
 };
 use chrono::{DateTime, Utc};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use uuid::Uuid;
@@ -64,6 +65,26 @@ struct ReservationStatusRequest {
     status: i16,
 }
 
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+struct LoyaltyPointsRequest {
+    #[validate(range(min = 1, max = 1_000_000))]
+    points: i64,
+    bill_amount: Option<Decimal>,
+    order_hash_id: Option<Uuid>,
+    invoice_hash_id: Option<Uuid>,
+    #[validate(length(max = 500))]
+    notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
+struct LoyaltyAdjustRequest {
+    points_delta: i64,
+    #[validate(length(max = 500))]
+    notes: Option<String>,
+}
+
 #[derive(Debug, Serialize, serde::Deserialize)]
 struct CustomerData {
     hash_id: Uuid,
@@ -107,8 +128,38 @@ pub fn routes(state: AppState) -> Router<AppState> {
             get(list_customers).post(create_customer),
         )
         .route(
+            "/api/v1/customers/{customer_id}",
+            get(get_customer)
+                .put(update_customer)
+                .patch(update_customer)
+                .delete(delete_customer),
+        )
+        .route(
+            "/api/v1/customers/{customer_id}/loyalty",
+            get(get_customer_loyalty),
+        )
+        .route(
+            "/api/v1/customers/{customer_id}/loyalty/earn",
+            post(earn_customer_loyalty),
+        )
+        .route(
+            "/api/v1/customers/{customer_id}/loyalty/redeem",
+            post(redeem_customer_loyalty),
+        )
+        .route(
+            "/api/v1/customers/{customer_id}/loyalty/adjust",
+            post(adjust_customer_loyalty),
+        )
+        .route("/api/v1/loyalty/leaderboard", get(loyalty_leaderboard))
+        .route(
             "/api/v1/reservations",
             get(list_reservations).post(create_reservation),
+        )
+        .route(
+            "/api/v1/reservations/{reservation_id}",
+            put(update_reservation)
+                .patch(update_reservation)
+                .delete(delete_reservation),
         )
         .route(
             "/api/v1/reservations/{reservation_id}/status",
@@ -179,7 +230,7 @@ async fn list_customers(
                 r#"
                 SELECT hash_id, name, phone_number, iso_code, email, created_at, updated_at
                 FROM customers
-                WHERE cafe_id = $1
+                WHERE cafe_id = $1 AND is_deleted = FALSE
                 ORDER BY updated_at DESC
                 LIMIT $2
                 "#,
@@ -195,6 +246,7 @@ async fn list_customers(
                 SELECT hash_id, name, phone_number, iso_code, email, created_at, updated_at
                 FROM customers
                 WHERE cafe_id = $1
+                  AND is_deleted = FALSE
                   AND (lower(name) LIKE $2 ESCAPE E'\\'
                        OR phone_number LIKE $2 ESCAPE E'\\'
                        OR lower(email) LIKE $2 ESCAPE E'\\')
@@ -215,6 +267,7 @@ async fn list_customers(
                 SELECT hash_id, name, phone_number, iso_code, email, created_at, updated_at
                 FROM customers
                 WHERE cafe_id = $1
+                  AND is_deleted = FALSE
                   AND (
                       lower(name) LIKE $2 ESCAPE E'\\'
                       OR phone_number LIKE $2 ESCAPE E'\\'
@@ -326,6 +379,670 @@ async fn create_customer(
     ))
 }
 
+async fn get_customer(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(customer_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    require_read(&auth, "customers", meta)?;
+    let row = sqlx::query(
+        "SELECT hash_id, name, phone_number, iso_code, email, created_at, updated_at \
+         FROM customers WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE",
+    )
+    .bind(customer_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    let customer = map_customer(&row, meta)?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Customer retrieved successfully.",
+        customer,
+    ))
+}
+
+async fn update_customer(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(customer_id): Path<Uuid>,
+    Json(request): Json<CustomerRequest>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, "customers", meta)?;
+    validate_payload(&request, meta)?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let row = sqlx::query(
+        r#"
+        UPDATE customers
+        SET name = $1,
+            phone_number = $2,
+            iso_code = $3,
+            email = $4,
+            updated_at = NOW()
+        WHERE hash_id = $5 AND cafe_id = $6 AND is_deleted = FALSE
+        RETURNING hash_id, name, phone_number, iso_code, email, created_at, updated_at
+        "#,
+    )
+    .bind(&request.name)
+    .bind(&request.phone_number)
+    .bind(&request.iso_code)
+    .bind(&request.email)
+    .bind(customer_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| map_customer_write_error(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "customer.updated",
+        "customer",
+        Some(customer_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "customers").await;
+    let customer = map_customer(&row, meta)?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Customer updated successfully.",
+        customer,
+    ))
+}
+
+async fn delete_customer(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(customer_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, "customers", meta)?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let res = sqlx::query(
+        "UPDATE customers SET is_deleted = TRUE, updated_at = NOW() \
+         WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE",
+    )
+    .bind(customer_id)
+    .bind(auth.cafe_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found(meta));
+    }
+    sqlx::query(
+        "INSERT INTO sync_tombstones (cafe_id, entity_type, record_hash_id) \
+         VALUES ($1, 'customers', $2) \
+         ON CONFLICT (cafe_id, entity_type, record_hash_id) DO NOTHING",
+    )
+    .bind(auth.cafe_id)
+    .bind(customer_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "customer.deleted",
+        "customer",
+        Some(customer_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "customers").await;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Customer deleted successfully.",
+        Option::<()>::None,
+    ))
+}
+
+async fn get_customer_loyalty(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(customer_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    require_read(&auth, "customers", meta)?;
+    let cid = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM customers WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE",
+    )
+    .bind(customer_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+
+    let profile = sqlx::query(
+        r#"
+        SELECT points_balance, lifetime_points_earned, lifetime_points_redeemed,
+               tier, total_spent, total_visits, last_visit_date, created_at, modified_at
+        FROM customer_loyalty
+        WHERE cafe_id = $1 AND customer_id = $2
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(cid)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    let tx_rows = sqlx::query(
+        r#"
+        SELECT hash_id, transaction_type, points, bill_amount, notes, created_date
+        FROM loyalty_transactions
+        WHERE cafe_id = $1 AND customer_id = $2
+        ORDER BY created_date DESC, id DESC
+        LIMIT 100
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(cid)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    let history = tx_rows
+        .iter()
+        .map(|row| {
+            Ok(serde_json::json!({
+                "hash_id": row.try_get::<Uuid, _>("hash_id")?,
+                "transaction_type": row.try_get::<String, _>("transaction_type")?,
+                "points": row.try_get::<i64, _>("points")?,
+                "bill_amount": row.try_get::<Option<Decimal>, _>("bill_amount")?,
+                "notes": row.try_get::<Option<String>, _>("notes")?,
+                "created_date": row.try_get::<DateTime<Utc>, _>("created_date")?,
+            }))
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()
+        .map_err(|error| ApiError::internal(meta, error))?;
+
+    let summary = match profile {
+        Some(row) => serde_json::json!({
+            "customer_hash_id": customer_id,
+            "points_balance": row.try_get::<i64, _>("points_balance").map_err(|e| ApiError::internal(meta, e))?,
+            "lifetime_points_earned": row.try_get::<i64, _>("lifetime_points_earned").map_err(|e| ApiError::internal(meta, e))?,
+            "lifetime_points_redeemed": row.try_get::<i64, _>("lifetime_points_redeemed").map_err(|e| ApiError::internal(meta, e))?,
+            "tier": row.try_get::<String, _>("tier").map_err(|e| ApiError::internal(meta, e))?,
+            "total_spent": row.try_get::<Decimal, _>("total_spent").map_err(|e| ApiError::internal(meta, e))?,
+            "total_visits": row.try_get::<i64, _>("total_visits").map_err(|e| ApiError::internal(meta, e))?,
+            "last_visit_date": row.try_get::<Option<DateTime<Utc>>, _>("last_visit_date").map_err(|e| ApiError::internal(meta, e))?,
+            "transactions": history,
+        }),
+        None => serde_json::json!({
+            "customer_hash_id": customer_id,
+            "points_balance": 0,
+            "lifetime_points_earned": 0,
+            "lifetime_points_redeemed": 0,
+            "tier": "Bronze",
+            "total_spent": Decimal::ZERO,
+            "total_visits": 0,
+            "last_visit_date": Option::<DateTime<Utc>>::None,
+            "transactions": history,
+        }),
+    };
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Customer loyalty retrieved successfully.",
+        summary,
+    ))
+}
+
+async fn earn_customer_loyalty(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(customer_id): Path<Uuid>,
+    Json(request): Json<LoyaltyPointsRequest>,
+) -> Result<Response, ApiError> {
+    mutate_loyalty(
+        state,
+        meta,
+        auth,
+        customer_id,
+        "EARNED",
+        request.points,
+        request.bill_amount,
+        request.order_hash_id,
+        request.invoice_hash_id,
+        request.notes,
+    )
+    .await
+}
+
+async fn redeem_customer_loyalty(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(customer_id): Path<Uuid>,
+    Json(request): Json<LoyaltyPointsRequest>,
+) -> Result<Response, ApiError> {
+    mutate_loyalty(
+        state,
+        meta,
+        auth,
+        customer_id,
+        "REDEEMED",
+        -request.points,
+        request.bill_amount,
+        request.order_hash_id,
+        request.invoice_hash_id,
+        request.notes,
+    )
+    .await
+}
+
+async fn adjust_customer_loyalty(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(customer_id): Path<Uuid>,
+    Json(request): Json<LoyaltyAdjustRequest>,
+) -> Result<Response, ApiError> {
+    validate_payload(&request, meta)?;
+    if request.points_delta == 0 {
+        return Err(ApiError::validation(
+            meta,
+            "points_delta must be non-zero.",
+            "points_delta",
+        ));
+    }
+    mutate_loyalty(
+        state,
+        meta,
+        auth,
+        customer_id,
+        "ADJUSTED",
+        request.points_delta,
+        None,
+        None,
+        None,
+        request.notes,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn mutate_loyalty(
+    state: AppState,
+    meta: RequestMeta,
+    auth: AuthContext,
+    customer_id: Uuid,
+    tx_type: &'static str,
+    delta: i64,
+    bill_amount: Option<Decimal>,
+    order_hash_id: Option<Uuid>,
+    invoice_hash_id: Option<Uuid>,
+    notes: Option<String>,
+) -> Result<Response, ApiError> {
+    if !auth.has_permission("customers:write") && !auth.has_permission("invoices:write") {
+        return Err(ApiError::forbidden(meta));
+    }
+    if delta == 0 {
+        return Err(ApiError::validation(
+            meta,
+            "points must be non-zero.",
+            "points",
+        ));
+    }
+    if bill_amount.is_some_and(|b| b.is_sign_negative()) {
+        return Err(ApiError::validation(
+            meta,
+            "bill_amount must be zero or greater.",
+            "bill_amount",
+        ));
+    }
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let cid = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM customers WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE FOR UPDATE",
+    )
+    .bind(customer_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+
+    sqlx::query(
+        "INSERT INTO customer_loyalty (cafe_id, customer_id) VALUES ($1, $2) \
+         ON CONFLICT (customer_id) DO NOTHING",
+    )
+    .bind(auth.cafe_id)
+    .bind(cid)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    let loyalty = sqlx::query(
+        "SELECT points_balance, lifetime_points_earned, lifetime_points_redeemed, total_spent, total_visits \
+         FROM customer_loyalty WHERE cafe_id = $1 AND customer_id = $2 FOR UPDATE",
+    )
+    .bind(auth.cafe_id)
+    .bind(cid)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    let balance: i64 = loyalty
+        .try_get("points_balance")
+        .map_err(|e| ApiError::internal(meta, e))?;
+    let earned: i64 = loyalty
+        .try_get("lifetime_points_earned")
+        .map_err(|e| ApiError::internal(meta, e))?;
+    let redeemed: i64 = loyalty
+        .try_get("lifetime_points_redeemed")
+        .map_err(|e| ApiError::internal(meta, e))?;
+    let total_spent: Decimal = loyalty
+        .try_get("total_spent")
+        .map_err(|e| ApiError::internal(meta, e))?;
+    let total_visits: i64 = loyalty
+        .try_get("total_visits")
+        .map_err(|e| ApiError::internal(meta, e))?;
+
+    let next_balance = balance
+        .checked_add(delta)
+        .ok_or_else(|| ApiError::conflict(meta))?;
+    if next_balance < 0 {
+        return Err(ApiError::conflict(meta));
+    }
+    let next_earned = if delta > 0 { earned + delta } else { earned };
+    let next_redeemed = if tx_type == "REDEEMED" && delta < 0 {
+        redeemed + delta.abs()
+    } else {
+        redeemed
+    };
+    let next_tier = loyalty_tier_for_lifetime_points(next_earned);
+    let added_spend = bill_amount.unwrap_or(Decimal::ZERO);
+    let added_visit = if tx_type == "EARNED" { 1 } else { 0 };
+
+    sqlx::query(
+        r#"
+        UPDATE customer_loyalty
+        SET points_balance = $1,
+            lifetime_points_earned = $2,
+            lifetime_points_redeemed = $3,
+            tier = $4,
+            total_spent = $5,
+            total_visits = $6,
+            last_visit_date = CASE WHEN $7 > 0 THEN NOW() ELSE last_visit_date END,
+            modified_at = NOW()
+        WHERE cafe_id = $8 AND customer_id = $9
+        "#,
+    )
+    .bind(next_balance)
+    .bind(next_earned)
+    .bind(next_redeemed)
+    .bind(next_tier)
+    .bind(total_spent + added_spend)
+    .bind(total_visits + added_visit)
+    .bind(added_visit)
+    .bind(auth.cafe_id)
+    .bind(cid)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    let order_id = match order_hash_id {
+        Some(h) => sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM orders WHERE hash_id = $1 AND cafe_id = $2",
+        )
+        .bind(h)
+        .bind(auth.cafe_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?,
+        None => None,
+    };
+    let invoice_id = match invoice_hash_id {
+        Some(h) => sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM invoices WHERE hash_id = $1 AND cafe_id = $2",
+        )
+        .bind(h)
+        .bind(auth.cafe_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?,
+        None => None,
+    };
+
+    let tx_hash_id = sqlx::query_scalar::<_, Uuid>(
+        r#"
+        INSERT INTO loyalty_transactions
+            (cafe_id, customer_id, order_id, invoice_id, transaction_type, points, bill_amount, notes)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        RETURNING hash_id
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .bind(cid)
+    .bind(order_id)
+    .bind(invoice_id)
+    .bind(tx_type)
+    .bind(delta)
+    .bind(bill_amount)
+    .bind(&notes)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "customer.loyalty_updated",
+        "customer_loyalty",
+        Some(tx_hash_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Customer loyalty updated successfully.",
+        serde_json::json!({
+            "transaction_hash_id": tx_hash_id,
+            "customer_hash_id": customer_id,
+            "points_balance": next_balance,
+            "lifetime_points_earned": next_earned,
+            "lifetime_points_redeemed": next_redeemed,
+            "tier": next_tier,
+        }),
+    ))
+}
+
+pub(super) async fn record_invoice_loyalty_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    cafe_id: i64,
+    customer_id: i64,
+    order_id: i64,
+    invoice_id: i64,
+    grand_total: Decimal,
+    meta: RequestMeta,
+) -> Result<(), ApiError> {
+    use rust_decimal::prelude::ToPrimitive;
+    if grand_total <= Decimal::ZERO {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO customer_loyalty (cafe_id, customer_id) VALUES ($1, $2) \
+         ON CONFLICT (customer_id) DO NOTHING",
+    )
+    .bind(cafe_id)
+    .bind(customer_id)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    let loyalty = sqlx::query(
+        "SELECT points_balance, lifetime_points_earned, total_spent, total_visits \
+         FROM customer_loyalty WHERE cafe_id = $1 AND customer_id = $2 FOR UPDATE",
+    )
+    .bind(cafe_id)
+    .bind(customer_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    let balance: i64 = loyalty
+        .try_get("points_balance")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let earned: i64 = loyalty
+        .try_get("lifetime_points_earned")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let total_spent: Decimal = loyalty
+        .try_get("total_spent")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let total_visits: i64 = loyalty
+        .try_get("total_visits")
+        .map_err(|error| ApiError::internal(meta, error))?;
+
+    let delta = (grand_total / Decimal::from(10))
+        .floor()
+        .to_i64()
+        .unwrap_or(0)
+        .max(0);
+    let next_balance = balance.saturating_add(delta);
+    let next_earned = earned.saturating_add(delta);
+    let next_tier = loyalty_tier_for_lifetime_points(next_earned);
+
+    sqlx::query(
+        r#"
+        UPDATE customer_loyalty
+        SET points_balance = $1,
+            lifetime_points_earned = $2,
+            tier = $3,
+            total_spent = $4,
+            total_visits = $5,
+            last_visit_date = NOW(),
+            modified_at = NOW()
+        WHERE cafe_id = $6 AND customer_id = $7
+        "#,
+    )
+    .bind(next_balance)
+    .bind(next_earned)
+    .bind(next_tier)
+    .bind(total_spent + grand_total)
+    .bind(total_visits + 1)
+    .bind(cafe_id)
+    .bind(customer_id)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    if delta > 0 {
+        sqlx::query(
+            r#"
+            INSERT INTO loyalty_transactions
+                (cafe_id, customer_id, order_id, invoice_id, transaction_type, points, bill_amount, notes)
+            VALUES ($1, $2, $3, $4, 'EARNED', $5, $6, 'Auto-earned on invoice settlement')
+            "#,
+        )
+        .bind(cafe_id)
+        .bind(customer_id)
+        .bind(order_id)
+        .bind(invoice_id)
+        .bind(delta)
+        .bind(grand_total)
+        .execute(&mut **transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    }
+    Ok(())
+}
+
+async fn loyalty_leaderboard(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+) -> Result<Response, ApiError> {
+    require_read(&auth, "customers", meta)?;
+    let rows = sqlx::query(
+        r#"
+        SELECT c.hash_id AS customer_hash_id, c.name, c.phone_number,
+               cl.points_balance, cl.lifetime_points_earned, cl.tier,
+               cl.total_spent, cl.total_visits
+        FROM customer_loyalty cl
+        JOIN customers c ON c.id = cl.customer_id
+        WHERE cl.cafe_id = $1 AND c.is_deleted = FALSE
+        ORDER BY cl.lifetime_points_earned DESC, cl.points_balance DESC
+        LIMIT 100
+        "#,
+    )
+    .bind(auth.cafe_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let list = rows
+        .iter()
+        .map(|row| {
+            Ok(serde_json::json!({
+                "customer_hash_id": row.try_get::<Uuid, _>("customer_hash_id")?,
+                "name": row.try_get::<Option<String>, _>("name")?,
+                "phone_number": row.try_get::<String, _>("phone_number")?,
+                "points_balance": row.try_get::<i64, _>("points_balance")?,
+                "lifetime_points_earned": row.try_get::<i64, _>("lifetime_points_earned")?,
+                "tier": row.try_get::<String, _>("tier")?,
+                "total_spent": row.try_get::<Decimal, _>("total_spent")?,
+                "total_visits": row.try_get::<i64, _>("total_visits")?,
+            }))
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Loyalty leaderboard retrieved successfully.",
+        list,
+    ))
+}
+
+fn loyalty_tier_for_lifetime_points(lifetime_points: i64) -> &'static str {
+    if lifetime_points >= 5_000 {
+        "Platinum"
+    } else if lifetime_points >= 1_500 {
+        "Gold"
+    } else if lifetime_points >= 500 {
+        "Silver"
+    } else {
+        "Bronze"
+    }
+}
+
 async fn list_reservations(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
@@ -392,6 +1109,15 @@ async fn create_reservation(
     .await?;
     let table_id =
         resolve_table(&mut transaction, auth.cafe_id, request.table_hash_id, meta).await?;
+    ensure_no_reservation_conflict(
+        &mut transaction,
+        auth.cafe_id,
+        table_id,
+        request.reservation_date_time,
+        None,
+        meta,
+    )
+    .await?;
     let row = sqlx::query(
         r#"
         INSERT INTO reservations
@@ -443,6 +1169,197 @@ async fn create_reservation(
         "Reservation created successfully.",
         reservation,
     ))
+}
+
+async fn update_reservation(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(reservation_id): Path<Uuid>,
+    Json(request): Json<ReservationRequest>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, "tables", meta)?;
+    validate_payload(&request, meta)?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let existing = sqlx::query(
+        "SELECT id, status FROM reservations WHERE hash_id = $1 AND cafe_id = $2 FOR UPDATE",
+    )
+    .bind(reservation_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    let existing_id: i64 = existing
+        .try_get("id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let existing_status: i16 = existing
+        .try_get("status")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    if matches!(existing_status, 3 | 4) {
+        return Err(ApiError::conflict(meta));
+    }
+    let customer_id = resolve_customer(
+        &mut transaction,
+        auth.cafe_id,
+        request.customer_hash_id,
+        meta,
+    )
+    .await?;
+    let table_id =
+        resolve_table(&mut transaction, auth.cafe_id, request.table_hash_id, meta).await?;
+    ensure_no_reservation_conflict(
+        &mut transaction,
+        auth.cafe_id,
+        table_id,
+        request.reservation_date_time,
+        Some(existing_id),
+        meta,
+    )
+    .await?;
+    sqlx::query(
+        r#"
+        UPDATE reservations
+        SET customer_id = $1,
+            customer_name = $2,
+            phone_number = $3,
+            iso_code = $4,
+            table_id = $5,
+            table_name = $6,
+            reservation_date_time = $7,
+            number_of_people = $8,
+            occasion = $9,
+            notes = $10,
+            updated_by = $11,
+            updated_at = NOW()
+        WHERE id = $12 AND cafe_id = $13
+        "#,
+    )
+    .bind(customer_id)
+    .bind(&request.customer_name)
+    .bind(&request.phone_number)
+    .bind(&request.iso_code)
+    .bind(table_id)
+    .bind(&request.table_name)
+    .bind(request.reservation_date_time)
+    .bind(request.number_of_people)
+    .bind(&request.occasion)
+    .bind(&request.notes)
+    .bind(auth.user_id)
+    .bind(existing_id)
+    .bind(auth.cafe_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "reservation.updated",
+        "reservation",
+        Some(reservation_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let reservation = fetch_reservation(&state.pool, auth.cafe_id, reservation_id, meta).await?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Reservation updated successfully.",
+        reservation,
+    ))
+}
+
+async fn delete_reservation(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Path(reservation_id): Path<Uuid>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, "tables", meta)?;
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let res = sqlx::query(
+        "UPDATE reservations SET status = 4, updated_by = $1, updated_at = NOW() \
+         WHERE hash_id = $2 AND cafe_id = $3 AND status <> 4",
+    )
+    .bind(auth.user_id)
+    .bind(reservation_id)
+    .bind(auth.cafe_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::not_found(meta));
+    }
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "reservation.cancelled",
+        "reservation",
+        Some(reservation_id),
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Reservation cancelled successfully.",
+        Option::<()>::None,
+    ))
+}
+
+async fn ensure_no_reservation_conflict(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    cafe_id: i64,
+    table_id: Option<i64>,
+    when: DateTime<Utc>,
+    exclude_id: Option<i64>,
+    meta: RequestMeta,
+) -> Result<(), ApiError> {
+    let Some(table_id) = table_id else {
+        return Ok(());
+    };
+    let conflict: bool = sqlx::query_scalar(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM reservations
+            WHERE cafe_id = $1
+              AND table_id = $2
+              AND status IN (0, 1)
+              AND ($3::bigint IS NULL OR id <> $3)
+              AND ABS(EXTRACT(EPOCH FROM (reservation_date_time - $4))) < 7200
+        )
+        "#,
+    )
+    .bind(cafe_id)
+    .bind(table_id)
+    .bind(exclude_id)
+    .bind(when)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    if conflict {
+        return Err(ApiError::conflict(meta));
+    }
+    Ok(())
 }
 
 async fn update_reservation_status(
@@ -532,16 +1449,16 @@ async fn resolve_customer(
     let Some(hash_id) = customer_hash_id else {
         return Ok(None);
     };
-    sqlx::query_scalar::<_, i64>("SELECT id FROM customers WHERE hash_id = $1 AND cafe_id = $2")
-        .bind(hash_id)
-        .bind(cafe_id)
-        .fetch_optional(&mut **transaction)
-        .await
-        .map_err(|error| ApiError::internal(meta, error))?
-        .ok_or_else(|| {
-            ApiError::validation(meta, "customer_hash_id is not valid.", "customer_hash_id")
-        })
-        .map(Some)
+    sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM customers WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE",
+    )
+    .bind(hash_id)
+    .bind(cafe_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::validation(meta, "customer_hash_id is not valid.", "customer_hash_id"))
+    .map(Some)
 }
 
 async fn resolve_table(

@@ -77,7 +77,7 @@ struct ReplaceUserPermissionsRequest {
     permission_ids: Vec<i64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct AdminUserData {
     hash_id: Uuid,
     first_name: String,
@@ -94,7 +94,7 @@ struct AdminUserData {
     last_login_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct UserListData {
     users: Vec<AdminUserData>,
     has_more: bool,
@@ -229,6 +229,22 @@ async fn list_users(
         ) session_data ON TRUE
     "#;
     let include_inactive = query.include_inactive.unwrap_or(true);
+    let cache_filter = format!(
+        "{limit}:{}:{include_inactive}:{}",
+        query.cursor.map(|id| id.to_string()).unwrap_or_default(),
+        plan.raw_normalized
+    );
+    let cache_key = cache::versioned_key(&state.redis, auth.cafe_id, "users", &cache_filter).await;
+    if let Some(ref key) = cache_key
+        && let Some(cached) = cache::get::<UserListData>(&state.redis, key).await
+    {
+        return Ok(success(
+            meta,
+            StatusCode::OK,
+            "Users retrieved successfully.",
+            cached,
+        ));
+    }
     let cursor_created_at = cursor.map(|(created_at, _)| created_at);
     let cursor_id = cursor.map(|(_, id)| id);
     let rows = match plan.mode {
@@ -345,15 +361,19 @@ async fn list_users(
     } else {
         None
     };
+    let data = UserListData {
+        users,
+        has_more,
+        next_cursor,
+    };
+    if let Some(ref key) = cache_key {
+        cache::set(&state.redis, key, &data).await;
+    }
     Ok(success(
         meta,
         StatusCode::OK,
         "Users retrieved successfully.",
-        UserListData {
-            users,
-            has_more,
-            next_cursor,
-        },
+        data,
     ))
 }
 
@@ -974,6 +994,7 @@ async fn replace_user_permissions(
         .commit()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "users").await;
     Ok(success(
         meta,
         StatusCode::OK,

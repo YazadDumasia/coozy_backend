@@ -31,18 +31,24 @@ pub async fn run(config: AppConfig) -> Result<(), Box<dyn Error + Send + Sync>> 
 
     let app_state = AppState::from_config(pool, redis, tokens, passwords, &config);
     app_state.initialize_rate_limiter().await?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let worker_handle =
+        crate::http::workers::spawn_background_workers(app_state.clone(), shutdown_rx);
     let app = router(app_state, config.server.max_request_body_bytes);
 
     let address: SocketAddr = format!("{}:{}", config.server.host, config.server.port).parse()?;
     let listener = TcpListener::bind(address).await?;
     tracing::info!(%address, "HTTP server listening");
 
-    serve(
+    let serve_result = serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), worker_handle).await;
+    serve_result?;
     Ok(())
 }
 
