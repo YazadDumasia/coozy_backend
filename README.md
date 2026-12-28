@@ -22,8 +22,8 @@ Production-oriented Rust backend for Coozy The Cafe. It uses Axum, Tokio, Postgr
 ## Requirements
 
 - Rust stable
-- PostgreSQL 17 or compatible
-- Redis 7 or compatible
+- PostgreSQL 19 or compatible (18+ uses `/var/lib/postgresql` volume mount)
+- Redis 8 or compatible
 - Docker Engine with Docker Compose, or Podman with a Compose provider, for containerized setup
 
 ## Quick start with Docker
@@ -38,6 +38,23 @@ docker compose up --build
 ```
 
 The API listens on `http://localhost:8081` by default (`COOZY_API_PORT` defaults to `8081` on the host, mapped to container port `8080`, with `COOZY_PROFILE=low-resource` enabled).
+
+Default loopback host ports (overridable in `.env` so they do not conflict with local services):
+- **API**: `127.0.0.1:8081` (`COOZY_API_PORT`)
+- **PostgreSQL 19**: `127.0.0.1:5433` (`COOZY_POSTGRES_PORT`, mapped to container `5432`)
+- **Redis 8**: `127.0.0.1:6380` (`COOZY_REDIS_PORT`, mapped to container `6379`)
+
+To run in the background without attaching logs:
+
+```bash
+docker compose up -d
+```
+
+If you just added your user to the `docker` group and get a permission error on `/var/run/docker.sock` in the current terminal:
+
+```bash
+newgrp docker <<< "docker compose up -d"
+```
 
 The Compose API port binds to `127.0.0.1` by default; PostgreSQL and Redis are also loopback-only. For a Flutter emulator or trusted LAN device, set `COOZY_API_BIND_ADDRESS=0.0.0.0` in `.env` and restrict access with the host firewall.
 
@@ -245,7 +262,19 @@ curl http://localhost:8081/api/v1/tables \
 
 ## API documentation and health
 
-Set `COOZY__SERVER__ENABLE_DOCS=true` to serve Swagger UI and the live OpenAPI endpoint (`enable_docs` defaults to `false`). `/api/v1/openapi.json` and `/metrics` require `Authorization: Bearer <access-token>` plus `X-Transaction-ID`.
+Set `COOZY__SERVER__ENABLE_DOCS=true` in `.env` and recreate the `api` container (`docker compose up -d api`) to serve Swagger UI and the live OpenAPI endpoint (`enable_docs` defaults to `false`). `/api/v1/openapi.json` and `/metrics` require `Authorization: Bearer <access-token>` plus `X-Transaction-ID`.
+
+When using Docker Compose, open <http://localhost:8081/swagger-ui>, paste the `access_token` from `POST /api/v1/auth/login` (without `Bearer `), and click **Load OpenAPI Spec**. If you have not created an admin account yet, run `bootstrap-admin` against the Compose PostgreSQL port (`5433`):
+
+```bash
+COOZY__DATABASE__URL="postgres://coozy:$(grep ^COOZY_POSTGRES_PASSWORD= .env | cut -d= -f2)@127.0.0.1:5433/coozy" \
+cargo run -- bootstrap-admin \
+  --cafe-name "Coozy Cafe" \
+  --first-name "Cafe" \
+  --last-name "Owner" \
+  --username "owner" \
+  --email "owner@example.com"
+```
 
 - Swagger UI: <http://localhost:8081/swagger-ui>
 - OpenAPI JSON (live, authenticated): <http://localhost:8081/api/v1/openapi.json>

@@ -16,7 +16,7 @@ use crate::error::{ApiError, RequestMeta};
 
 use super::AppState;
 
-const MAX_OUTBOX_ATTEMPTS: i32 = 10;
+pub(super) const MAX_OUTBOX_ATTEMPTS: i32 = 10;
 const OUTBOX_BATCH_SIZE: i64 = 50;
 const OUTBOX_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const RETENTION_INTERVAL: Duration = Duration::from_secs(3600);
@@ -393,9 +393,21 @@ pub(super) async fn send_signed_webhook_delivery(
 }
 
 pub(crate) async fn relay_outbox_once(state: &AppState) -> usize {
+    if let Err(retry_after) = state.db_breaker().allow_request() {
+        tracing::debug!(
+            retry_after_secs = retry_after.as_secs(),
+            "outbox relay skipped while postgres circuit breaker is open"
+        );
+        return 0;
+    }
+
     let mut transaction = match state.pool().begin().await {
-        Ok(tx) => tx,
+        Ok(tx) => {
+            state.db_breaker().record_success();
+            tx
+        }
         Err(error) => {
+            state.db_breaker().record_failure();
             tracing::warn!(%error, "outbox relay could not begin transaction");
             return 0;
         }
@@ -432,12 +444,21 @@ pub(crate) async fn relay_outbox_once(state: &AppState) -> usize {
         return 0;
     }
 
-    let mut redis_conn = match state.redis().get_multiplexed_async_connection().await {
-        Ok(conn) => Some(conn),
-        Err(error) => {
-            tracing::warn!(%error, "outbox relay Redis connection unavailable");
-            None
+    let mut redis_conn = if state.redis_breaker().allow_request().is_ok() {
+        match state.redis().get_multiplexed_async_connection().await {
+            Ok(conn) => {
+                state.redis_breaker().record_success();
+                Some(conn)
+            }
+            Err(error) => {
+                state.redis_breaker().record_failure();
+                tracing::warn!(%error, "outbox relay Redis connection unavailable");
+                None
+            }
         }
+    } else {
+        tracing::debug!("outbox relay skipping Redis while circuit breaker is open");
+        None
     };
 
     let mut pending_webhooks: Vec<(i64, Uuid, String, String, String, String)> = Vec::new();

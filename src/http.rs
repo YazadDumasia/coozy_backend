@@ -36,6 +36,7 @@ mod admin_users;
 mod api_keys;
 mod auth;
 mod cache;
+mod circuit_breaker;
 mod customers;
 mod financial;
 mod inventory;
@@ -45,6 +46,7 @@ mod mfa;
 mod notifications;
 mod operations;
 mod orders;
+mod outbox_admin;
 mod pos_config;
 mod rate_limit;
 mod remaining;
@@ -92,6 +94,8 @@ pub struct AppState {
     failure_log_retention_days: u32,
     metrics: Arc<RuntimeMetrics>,
     outbox_notify: Arc<Notify>,
+    db_breaker: circuit_breaker::CircuitBreaker,
+    redis_breaker: circuit_breaker::CircuitBreaker,
 }
 
 impl AppState {
@@ -130,6 +134,8 @@ impl AppState {
             failure_log_retention_days: 30,
             metrics: Arc::new(RuntimeMetrics::default()),
             outbox_notify: Arc::new(Notify::new()),
+            db_breaker: circuit_breaker::CircuitBreaker::new(5, Duration::from_secs(15)),
+            redis_breaker: circuit_breaker::CircuitBreaker::new(5, Duration::from_secs(15)),
         }
     }
 
@@ -160,6 +166,8 @@ impl AppState {
             failure_log_retention_days: config.server.failure_log_retention_days,
             metrics: Arc::new(RuntimeMetrics::default()),
             outbox_notify: Arc::new(Notify::new()),
+            db_breaker: circuit_breaker::CircuitBreaker::new(5, Duration::from_secs(15)),
+            redis_breaker: circuit_breaker::CircuitBreaker::new(5, Duration::from_secs(15)),
         }
     }
 
@@ -193,6 +201,14 @@ impl AppState {
 
     pub(crate) fn trigger_outbox_relay(&self) {
         self.outbox_notify.notify_one();
+    }
+
+    pub(crate) fn db_breaker(&self) -> &circuit_breaker::CircuitBreaker {
+        &self.db_breaker
+    }
+
+    pub(crate) fn redis_breaker(&self) -> &circuit_breaker::CircuitBreaker {
+        &self.redis_breaker
     }
 
     pub async fn initialize_rate_limiter(&self) -> Result<(), redis::RedisError> {
@@ -255,6 +271,7 @@ fn mounted_routes(state: AppState) -> Router {
         .merge(financial::routes(state.clone()))
         .merge(inventory::routes(state.clone()))
         .merge(operations::routes(state.clone()))
+        .merge(outbox_admin::routes(state.clone()))
         .merge(pos_config::routes(state.clone()))
         .merge(reports::routes(state.clone()))
         .merge(search::routes(state.clone()))
@@ -674,6 +691,13 @@ async fn metrics(
     let pool_size = state.pool.size();
     let pool_idle = state.pool.num_idle();
     let ws_active = websocket::active_connection_count();
+    let db_cb_state = state.db_breaker.state();
+    let redis_cb_state = state.redis_breaker.state();
+    let cb_val = |s: circuit_breaker::CircuitState| match s {
+        circuit_breaker::CircuitState::Closed => 0,
+        circuit_breaker::CircuitState::HalfOpen => 1,
+        circuit_breaker::CircuitState::Open => 2,
+    };
     let body = format!(
         "# HELP coozy_backend_up Backend process is running.\n\
          # TYPE coozy_backend_up gauge\n\
@@ -709,8 +733,16 @@ async fn metrics(
          coozy_outbox_events_failed_total {outbox_err}\n\
          # HELP coozy_retention_deleted_rows_total Rows purged by retention background worker.\n\
          # TYPE coozy_retention_deleted_rows_total counter\n\
-         coozy_retention_deleted_rows_total {retention}\n",
+         coozy_retention_deleted_rows_total {retention}\n\
+         # HELP coozy_circuit_breaker_state Circuit breaker state (0=closed, 1=half_open, 2=open).\n\
+         # TYPE coozy_circuit_breaker_state gauge\n\
+         coozy_circuit_breaker_state{{dependency=\"postgres\",state=\"{db_cb_name}\"}} {db_cb_val}\n\
+         coozy_circuit_breaker_state{{dependency=\"redis\",state=\"{redis_cb_name}\"}} {redis_cb_val}\n",
         schema_version = state.schema_version,
+        db_cb_name = db_cb_state.as_str(),
+        db_cb_val = cb_val(db_cb_state),
+        redis_cb_name = redis_cb_state.as_str(),
+        redis_cb_val = cb_val(redis_cb_state),
         requests = m.http_requests_total.load(Ordering::Relaxed),
         in_flight = m.http_requests_in_flight.load(Ordering::Relaxed),
         r2xx = m.http_responses_2xx.load(Ordering::Relaxed),
@@ -734,6 +766,14 @@ async fn readiness(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
 ) -> Result<Response, ApiError> {
+    if let Err(retry_after) = state.db_breaker.allow_request() {
+        let mut resp = ApiError::service_unavailable(meta).into_response();
+        if let Ok(val) = HeaderValue::from_str(&retry_after.as_secs().max(1).to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        return Ok(resp);
+    }
+
     let database_check = async {
         let _: i32 = sqlx::query_scalar("SELECT 1")
             .fetch_one(&state.pool)
@@ -743,11 +783,31 @@ async fn readiness(
             .await
     };
     let database_ready = match timeout(Duration::from_secs(2), database_check).await {
-        Ok(Ok(Some(version))) => version >= state.schema_version,
-        Ok(Ok(None)) => false,
-        Ok(Err(error)) => return Err(ApiError::dependency_unavailable(meta, error)),
-        Err(error) => return Err(ApiError::dependency_unavailable(meta, error)),
+        Ok(Ok(Some(version))) => {
+            state.db_breaker.record_success();
+            version >= state.schema_version
+        }
+        Ok(Ok(None)) => {
+            state.db_breaker.record_success();
+            false
+        }
+        Ok(Err(error)) => {
+            state.db_breaker.record_failure();
+            return Err(ApiError::dependency_unavailable(meta, error));
+        }
+        Err(error) => {
+            state.db_breaker.record_failure();
+            return Err(ApiError::dependency_unavailable(meta, error));
+        }
     };
+
+    if let Err(retry_after) = state.redis_breaker.allow_request() {
+        let mut resp = ApiError::service_unavailable(meta).into_response();
+        if let Ok(val) = HeaderValue::from_str(&retry_after.as_secs().max(1).to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        return Ok(resp);
+    }
 
     let redis_check = async {
         let mut connection = state.redis.get_multiplexed_async_connection().await?;
@@ -757,9 +817,18 @@ async fn readiness(
         Ok::<bool, redis::RedisError>(reply == "PONG")
     };
     let redis_ready = match timeout(Duration::from_secs(2), redis_check).await {
-        Ok(Ok(ready)) => ready,
-        Ok(Err(error)) => return Err(ApiError::dependency_unavailable(meta, error)),
-        Err(error) => return Err(ApiError::dependency_unavailable(meta, error)),
+        Ok(Ok(ready)) => {
+            state.redis_breaker.record_success();
+            ready
+        }
+        Ok(Err(error)) => {
+            state.redis_breaker.record_failure();
+            return Err(ApiError::dependency_unavailable(meta, error));
+        }
+        Err(error) => {
+            state.redis_breaker.record_failure();
+            return Err(ApiError::dependency_unavailable(meta, error));
+        }
     };
 
     if !database_ready || !redis_ready || state.schema_version < CURRENT_SCHEMA_VERSION {

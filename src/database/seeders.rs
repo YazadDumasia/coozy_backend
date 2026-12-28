@@ -36,7 +36,7 @@ INSERT INTO permissions (name, description) VALUES
     ('settings:read', 'Read user and cafe settings'),
     ('settings:write', 'Update user and cafe settings'),
     ('integrations:read', 'Read integration service status'),
-    ('notifications:read', 'Read and update the user's notification inbox'),
+    ('notifications:read', 'Read and update the user''s notification inbox'),
     ('sync:read', 'Read cafe synchronization data'),
     ('sync:write', 'Submit cafe synchronization changes'),
     ('api_keys:manage', 'Create, rotate, and revoke API keys')

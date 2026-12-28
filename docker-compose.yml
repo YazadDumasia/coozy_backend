@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:19-alpine
     command: ["postgres", "-c", "shared_buffers=32MB", "-c", "max_connections=25"]
     mem_limit: ${COOZY_POSTGRES_MEM_LIMIT:-192m}
     environment:
@@ -8,9 +8,9 @@ services:
       POSTGRES_USER: coozy
       POSTGRES_PASSWORD: ${COOZY_POSTGRES_PASSWORD:?set COOZY_POSTGRES_PASSWORD}
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${COOZY_POSTGRES_PORT:-5433}:5432"
     volumes:
-      - coozy_postgres:/var/lib/postgresql/data
+      - coozy_postgres:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U coozy -d coozy"]
       interval: 5s
@@ -18,13 +18,13 @@ services:
       retries: 20
 
   redis:
-    image: redis:7-alpine
-    command: ["sh", "-c", "exec redis-server --appendonly yes --maxmemory 48mb --maxmemory-policy allkeys-lru --requirepass \"$REDISCLI_AUTH\""]
+    image: redis:8-alpine
+    command: ["sh", "-c", "exec redis-server --appendonly yes --maxmemory 48mb --maxmemory-policy allkeys-lru --requirepass \"$$REDISCLI_AUTH\""]
     mem_limit: ${COOZY_REDIS_MEM_LIMIT:-64m}
     environment:
       REDISCLI_AUTH: ${COOZY_REDIS_PASSWORD:?set COOZY_REDIS_PASSWORD}
     ports:
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${COOZY_REDIS_PORT:-6380}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -46,6 +46,7 @@ services:
       COOZY_PROFILE: ${COOZY_PROFILE:-low-resource}
       COOZY__SERVER__HOST: 0.0.0.0
       COOZY__SERVER__PORT: 8080
+      COOZY__SERVER__ENABLE_DOCS: ${COOZY__SERVER__ENABLE_DOCS:-false}
       COOZY__DATABASE__URL: postgres://coozy:${COOZY_POSTGRES_PASSWORD:?set COOZY_POSTGRES_PASSWORD}@postgres:5432/coozy
       COOZY__REDIS__URL: redis://:${COOZY_REDIS_PASSWORD:?set COOZY_REDIS_PASSWORD}@redis:6379
       COOZY__AUTH__JWT_SECRET: ${COOZY__AUTH__JWT_SECRET:?set COOZY__AUTH__JWT_SECRET}
