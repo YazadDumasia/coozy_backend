@@ -1,7 +1,10 @@
-use std::net::IpAddr;
+use std::{fmt, marker::PhantomData, net::IpAddr, str::FromStr};
 
 use config::{Config, Environment, File};
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, SeqAccess, Visitor},
+};
 use thiserror::Error;
 use validator::ValidateEmail;
 
@@ -23,11 +26,15 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub max_request_body_bytes: usize,
+    #[serde(deserialize_with = "deserialize_comma_list")]
     pub trusted_proxy_ips: Vec<IpAddr>,
+    #[serde(default)]
+    pub trust_private_proxy_ips: bool,
     pub worker_threads: usize,
     pub max_in_flight_requests: usize,
     pub request_timeout_seconds: u64,
     pub enable_docs: bool,
+    #[serde(deserialize_with = "deserialize_comma_list")]
     pub cors_allowed_origins: Vec<String>,
     pub sync_snapshot_row_limit: i64,
     pub max_report_days: i64,
@@ -132,6 +139,52 @@ impl Default for BootstrapConfig {
     }
 }
 
+fn deserialize_comma_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + FromStr,
+    T::Err: fmt::Display,
+{
+    struct CommaListVisitor<T>(PhantomData<T>);
+
+    impl<'de, T> Visitor<'de> for CommaListVisitor<T>
+    where
+        T: Deserialize<'de> + FromStr,
+        T::Err: fmt::Display,
+    {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a sequence or comma-separated string")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(|item| T::from_str(item).map_err(de::Error::custom))
+                .collect()
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(item) = seq.next_element()? {
+                items.push(item);
+            }
+            Ok(items)
+        }
+    }
+
+    deserializer.deserialize_any(CommaListVisitor(PhantomData))
+}
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("failed to load .env file: {0}")]
@@ -157,6 +210,13 @@ impl AppConfig {
     }
 
     pub fn load_with_profile(profile: Option<&str>) -> Result<Self, ConfigError> {
+        Self::load_with_profile_and_env(profile, Environment::with_prefix("COOZY").separator("__"))
+    }
+
+    pub fn load_with_profile_and_env(
+        profile: Option<&str>,
+        env_source: Environment,
+    ) -> Result<Self, ConfigError> {
         let mut builder =
             Config::builder().add_source(File::with_name("config/default").required(false));
 
@@ -172,9 +232,7 @@ impl AppConfig {
             builder = builder.add_source(File::with_name(&profile_path).required(true));
         }
 
-        let config = builder
-            .add_source(Environment::with_prefix("COOZY").separator("__"))
-            .build()?;
+        let config = builder.add_source(env_source).build()?;
         let settings: Self = config.try_deserialize()?;
         Ok(settings)
     }
@@ -503,6 +561,94 @@ mod tests {
         assert!(settings.validate().is_err());
 
         settings.bootstrap.enabled = false;
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn default_config_disables_private_proxy_trust() {
+        let source = Config::builder()
+            .add_source(File::with_name("config/default"))
+            .build()
+            .expect("default configuration should load");
+        let settings: AppConfig = source
+            .try_deserialize()
+            .expect("default settings should deserialize");
+        assert!(!settings.server.trust_private_proxy_ips);
+    }
+
+    #[test]
+    fn env_source_parses_comma_separated_cors_and_proxy_ips_while_keeping_secrets_as_strings() {
+        let env_map = std::collections::HashMap::from([
+            (
+                "COOZY__DATABASE__URL".to_owned(),
+                "postgres://localhost/coozy".to_owned(),
+            ),
+            (
+                "COOZY__AUTH__JWT_SECRET".to_owned(),
+                "123456,78901234567890123456789012".to_owned(),
+            ),
+            (
+                "COOZY__SERVER__TRUST_PRIVATE_PROXY_IPS".to_owned(),
+                "true".to_owned(),
+            ),
+            (
+                "COOZY__SERVER__CORS_ALLOWED_ORIGINS".to_owned(),
+                "https://app.example.com, https://admin.example.com, ".to_owned(),
+            ),
+            (
+                "COOZY__SERVER__TRUSTED_PROXY_IPS".to_owned(),
+                "10.0.0.1, 100.64.0.2".to_owned(),
+            ),
+        ]);
+        let env_source = config::Environment::with_prefix("COOZY")
+            .separator("__")
+            .source(Some(env_map));
+        let settings = AppConfig::load_with_profile_and_env(Some("low-resource"), env_source)
+            .expect("environment overrides should deserialize");
+        assert!(settings.validate().is_ok());
+        assert!(settings.server.trust_private_proxy_ips);
+        assert_eq!(
+            settings.server.cors_allowed_origins,
+            vec![
+                "https://app.example.com".to_owned(),
+                "https://admin.example.com".to_owned(),
+            ]
+        );
+        assert_eq!(
+            settings.server.trusted_proxy_ips,
+            vec![
+                "10.0.0.1".parse::<std::net::IpAddr>().expect("valid IP"),
+                "100.64.0.2".parse::<std::net::IpAddr>().expect("valid IP"),
+            ]
+        );
+        assert_eq!(
+            settings.auth.jwt_secret,
+            "123456,78901234567890123456789012"
+        );
+    }
+
+    #[test]
+    fn env_source_empty_cors_origins_yields_empty_vec() {
+        let env_map = std::collections::HashMap::from([
+            (
+                "COOZY__DATABASE__URL".to_owned(),
+                "postgres://localhost/coozy".to_owned(),
+            ),
+            (
+                "COOZY__AUTH__JWT_SECRET".to_owned(),
+                "a-secure-test-secret-with-at-least-32-bytes".to_owned(),
+            ),
+            (
+                "COOZY__SERVER__CORS_ALLOWED_ORIGINS".to_owned(),
+                " , ".to_owned(),
+            ),
+        ]);
+        let env_source = config::Environment::with_prefix("COOZY")
+            .separator("__")
+            .source(Some(env_map));
+        let settings = AppConfig::load_with_profile_and_env(Some("low-resource"), env_source)
+            .expect("empty CORS override should deserialize");
+        assert!(settings.server.cors_allowed_origins.is_empty());
         assert!(settings.validate().is_ok());
     }
 }
