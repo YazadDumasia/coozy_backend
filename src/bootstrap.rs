@@ -6,16 +6,30 @@ use sqlx::PgPool;
 use tokio::net::TcpListener;
 
 use crate::{
-    config::AppConfig,
+    config::{AppConfig, AuthConfig, BootstrapConfig},
     database,
     http::{AppState, router},
     security::{PasswordService, TokenService},
 };
 
+const BOOTSTRAP_ADVISORY_LOCK_KEY: i64 = 0x434f_4f5a_5942_4f4f;
+
 pub async fn run(config: AppConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
     let pool: PgPool = database::connect(&config.database).await?;
     database::run_migrations(&pool).await?;
     database::seed_initial_data(&pool).await?;
+    if config.bootstrap.enabled {
+        let created =
+            provision_initial_admin(&pool, &config.bootstrap, &config.auth, false).await?;
+        if created {
+            tracing::info!(
+                cafe = %config.bootstrap.cafe_name.trim(),
+                username = %config.bootstrap.username.trim(),
+                email = %config.bootstrap.email.trim().to_ascii_lowercase(),
+                "default administrator account provisioned"
+            );
+        }
+    }
     let redis = RedisClient::open(config.redis.url.as_str())?;
     let tokens = TokenService::new(
         config.auth.jwt_secret.as_bytes(),
@@ -93,31 +107,85 @@ pub async fn bootstrap_admin(config: AppConfig) -> Result<(), Box<dyn Error + Se
     let pool = database::connect(&config.database).await?;
     database::run_migrations(&pool).await?;
     database::seed_initial_data(&pool).await?;
+    let spec = BootstrapConfig {
+        enabled: true,
+        cafe_name: cafe_name.clone(),
+        first_name,
+        last_name,
+        username,
+        email,
+        password,
+    };
+    let created = provision_initial_admin(&pool, &spec, &config.auth, true).await?;
+    pool.close().await;
+    if created {
+        tracing::info!(cafe = %cafe_name, "one-time administrator bootstrap completed");
+    }
+    Ok(())
+}
+
+async fn provision_initial_admin(
+    pool: &PgPool,
+    bootstrap: &BootstrapConfig,
+    auth: &AuthConfig,
+    fail_if_exists: bool,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    let mut transaction = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(BOOTSTRAP_ADVISORY_LOCK_KEY)
+        .execute(&mut *transaction)
+        .await?;
+
     let existing = sqlx::query_scalar::<_, i64>(
         r#"
         SELECT COUNT(*)
         FROM user_logins u
         JOIN roles r ON r.id = u.role_id
-        WHERE r.name IN ('superuser', 'owner', 'admin')
+        WHERE LOWER(r.name) IN ('superuser', 'owner', 'admin')
         "#,
     )
-    .fetch_one(&pool)
+    .fetch_one(&mut *transaction)
     .await?;
     if existing > 0 {
-        pool.close().await;
-        return Err("an administrator already exists; bootstrap is refused".into());
+        transaction.rollback().await?;
+        if fail_if_exists {
+            return Err("an administrator already exists; bootstrap is refused".into());
+        }
+        return Ok(false);
     }
-    let password_hash = crate::security::hash_password(&password)?;
-    let mut transaction = pool.begin().await?;
+
+    let cafe_name = bootstrap.cafe_name.trim();
+    let first_name = bootstrap.first_name.trim();
+    let last_name = bootstrap.last_name.trim();
+    let username = bootstrap.username.trim();
+    let email = bootstrap.email.trim().to_ascii_lowercase();
+    let password_service = PasswordService::new(
+        auth.argon2_memory_kib,
+        auth.argon2_iterations,
+        auth.max_concurrent_password_hashes,
+    )?;
+    let password_hash = password_service
+        .hash_password_async(bootstrap.password.clone())
+        .await?;
+
     let cafe_id = sqlx::query_scalar::<_, i64>("INSERT INTO cafes (name) VALUES ($1) RETURNING id")
-        .bind(&cafe_name)
+        .bind(cafe_name)
         .fetch_one(&mut *transaction)
         .await?;
     sqlx::query("INSERT INTO business_profiles (cafe_id, cafe_name) VALUES ($1, $2)")
         .bind(cafe_id)
-        .bind(&cafe_name)
+        .bind(cafe_name)
         .execute(&mut *transaction)
         .await?;
+    for default_mode in ["Cash", "Card", "UPI"] {
+        sqlx::query(
+            "INSERT INTO payment_modes (cafe_id, payment_method_name, is_enabled) VALUES ($1, $2, TRUE)",
+        )
+        .bind(cafe_id)
+        .bind(default_mode)
+        .execute(&mut *transaction)
+        .await?;
+    }
     let role_id =
         sqlx::query_scalar::<_, i64>("SELECT id FROM roles WHERE LOWER(name) = 'owner' LIMIT 1")
             .fetch_one(&mut *transaction)
@@ -134,7 +202,7 @@ pub async fn bootstrap_admin(config: AppConfig) -> Result<(), Box<dyn Error + Se
     .bind(first_name)
     .bind(last_name)
     .bind(username)
-    .bind(email)
+    .bind(&email)
     .bind(password_hash)
     .bind(role_id)
     .fetch_one(&mut *transaction)
@@ -150,10 +218,12 @@ pub async fn bootstrap_admin(config: AppConfig) -> Result<(), Box<dyn Error + Se
     .bind(role_id)
     .execute(&mut *transaction)
     .await?;
+    sqlx::query("INSERT INTO user_profiles (user_id) VALUES ($1) ON CONFLICT DO NOTHING")
+        .bind(user_id)
+        .execute(&mut *transaction)
+        .await?;
     transaction.commit().await?;
-    pool.close().await;
-    tracing::info!(cafe = %cafe_name, "one-time administrator bootstrap completed");
-    Ok(())
+    Ok(true)
 }
 
 fn flag_value<'a>(arguments: &'a [String], flag: &str) -> Option<&'a str> {

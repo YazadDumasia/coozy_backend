@@ -1,4 +1,13 @@
 target
 .git
 .env
+.env.*
 backups
+scripts/*
+!scripts/docker-entrypoint.sh
+tests
+docs/*
+!docs/openapi.json
+*.md
+.claude
+.gemini

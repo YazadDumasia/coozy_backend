@@ -40,6 +40,7 @@ mod circuit_breaker;
 mod customers;
 mod financial;
 mod inventory;
+mod mcp;
 mod menu;
 mod menu_extras;
 mod mfa;
@@ -92,6 +93,8 @@ pub struct AppState {
     sync_snapshot_row_limit: i64,
     max_report_days: i64,
     failure_log_retention_days: u32,
+    database_max_connections: u32,
+    mcp_db_semaphore: Arc<Semaphore>,
     metrics: Arc<RuntimeMetrics>,
     outbox_notify: Arc<Notify>,
     db_breaker: circuit_breaker::CircuitBreaker,
@@ -132,6 +135,8 @@ impl AppState {
             sync_snapshot_row_limit: 5_000,
             max_report_days: 730,
             failure_log_retention_days: 30,
+            database_max_connections: 5,
+            mcp_db_semaphore: Arc::new(Semaphore::new(3)),
             metrics: Arc::new(RuntimeMetrics::default()),
             outbox_notify: Arc::new(Notify::new()),
             db_breaker: circuit_breaker::CircuitBreaker::new(5, Duration::from_secs(15)),
@@ -146,6 +151,8 @@ impl AppState {
         passwords: PasswordService,
         config: &AppConfig,
     ) -> Self {
+        let database_max_connections = config.database.max_connections.max(1);
+        let mcp_permits = (database_max_connections.saturating_sub(2)).max(1) as usize;
         Self {
             pool,
             redis,
@@ -164,6 +171,8 @@ impl AppState {
             sync_snapshot_row_limit: config.server.sync_snapshot_row_limit,
             max_report_days: config.server.max_report_days,
             failure_log_retention_days: config.server.failure_log_retention_days,
+            database_max_connections,
+            mcp_db_semaphore: Arc::new(Semaphore::new(mcp_permits)),
             metrics: Arc::new(RuntimeMetrics::default()),
             outbox_notify: Arc::new(Notify::new()),
             db_breaker: circuit_breaker::CircuitBreaker::new(5, Duration::from_secs(15)),
@@ -209,6 +218,14 @@ impl AppState {
 
     pub(crate) fn redis_breaker(&self) -> &circuit_breaker::CircuitBreaker {
         &self.redis_breaker
+    }
+
+    pub(crate) fn mcp_db_semaphore(&self) -> &Semaphore {
+        &self.mcp_db_semaphore
+    }
+
+    pub(crate) fn database_max_connections(&self) -> u32 {
+        self.database_max_connections
     }
 
     pub async fn initialize_rate_limiter(&self) -> Result<(), redis::RedisError> {
@@ -270,6 +287,7 @@ fn mounted_routes(state: AppState) -> Router {
         .merge(notifications::routes(state.clone()))
         .merge(financial::routes(state.clone()))
         .merge(inventory::routes(state.clone()))
+        .merge(mcp::routes(state.clone()))
         .merge(operations::routes(state.clone()))
         .merge(outbox_admin::routes(state.clone()))
         .merge(pos_config::routes(state.clone()))
@@ -285,8 +303,21 @@ fn mounted_routes(state: AppState) -> Router {
     if state.enable_docs {
         app = app
             .route("/swagger-ui", get(swagger_ui))
-            .route("/swagger-ui/app.js", get(swagger_ui_js))
-            .route("/swagger-ui/style.css", get(swagger_ui_css));
+            .route("/swagger-ui/", get(swagger_ui))
+            .route("/swagger-ui/openapi.json", get(swagger_openapi_json))
+            .route("/swagger-ui/swagger-ui.css", get(swagger_ui_css))
+            .route(
+                "/swagger-ui/swagger-ui-bundle.js",
+                get(swagger_ui_bundle_js),
+            )
+            .route(
+                "/swagger-ui/swagger-ui-standalone-preset.js",
+                get(swagger_ui_standalone_preset_js),
+            )
+            .route(
+                "/swagger-ui/swagger-initializer.js",
+                get(swagger_ui_initializer_js),
+            );
     }
     app.fallback(not_found).with_state(state)
 }
@@ -314,13 +345,18 @@ pub fn router(state: AppState, max_body_bytes: usize) -> Router {
                 ])
                 .allow_headers([
                     header::AUTHORIZATION,
+                    header::ACCEPT,
                     HeaderName::from_static("x-api-key"),
                     HeaderName::from_static("x-transaction-id"),
                     HeaderName::from_static("x-idempotency-key"),
+                    HeaderName::from_static("mcp-protocol-version"),
+                    HeaderName::from_static("mcp-session-id"),
                     header::CONTENT_TYPE,
                 ])
                 .expose_headers([
                     HeaderName::from_static("x-transaction-id"),
+                    HeaderName::from_static("mcp-session-id"),
+                    HeaderName::from_static("mcp-protocol-version"),
                     HeaderName::from_static("ratelimit-limit"),
                     HeaderName::from_static("ratelimit-remaining"),
                     HeaderName::from_static("ratelimit-reset"),
@@ -614,71 +650,61 @@ async fn openapi(Extension(meta): Extension<RequestMeta>) -> impl IntoResponse {
     }
 }
 
+fn static_asset_response(content_type: &'static str, body: &'static [u8]) -> impl IntoResponse {
+    (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body)
+}
+
 async fn swagger_ui() -> impl IntoResponse {
     let html = r#"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Coozy Cafe API Docs</title>
-  <link rel="stylesheet" href="/swagger-ui/style.css">
+  <link rel="stylesheet" href="/swagger-ui/swagger-ui.css">
 </head>
 <body>
-  <main class="container">
-    <h1>Coozy Cafe API Documentation</h1>
-    <p>Enter a Bearer access token to fetch <code>/api/v1/openapi.json</code>.</p>
-    <form id="docs-form">
-      <input id="token-input" type="password" placeholder="Bearer JWT token" autocomplete="off">
-      <button type="submit">Load OpenAPI Spec</button>
-    </form>
-    <pre id="spec-output">Waiting for token...</pre>
-  </main>
-  <script src="/swagger-ui/app.js"></script>
+  <div id="swagger-ui"></div>
+  <script src="/swagger-ui/swagger-ui-bundle.js" charset="UTF-8"></script>
+  <script src="/swagger-ui/swagger-ui-standalone-preset.js" charset="UTF-8"></script>
+  <script src="/swagger-ui/swagger-initializer.js" charset="UTF-8"></script>
 </body>
 </html>"#;
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        html,
-    )
+    static_asset_response("text/html; charset=utf-8", html.as_bytes())
 }
 
-async fn swagger_ui_js() -> impl IntoResponse {
-    let js = r#"document.getElementById('docs-form').addEventListener('submit', async function (event) {
-  event.preventDefault();
-  const output = document.getElementById('spec-output');
-  const token = document.getElementById('token-input').value.trim();
-  if (!token) { output.textContent = 'Please provide a Bearer token.'; return; }
-  const txId = crypto.randomUUID();
-  output.textContent = 'Loading...';
-  try {
-    const res = await fetch('/api/v1/openapi.json', {
-      headers: {
-        'Authorization': 'Bearer ' + token,
-        'X-Transaction-ID': txId
-      }
-    });
-    const body = await res.json();
-    output.textContent = JSON.stringify(body.data || body, null, 2);
-  } catch (err) {
-    output.textContent = 'Failed to load spec: ' + err;
-  }
-});"#;
-    (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            "application/javascript; charset=utf-8",
-        )],
-        js,
+async fn swagger_openapi_json() -> impl IntoResponse {
+    static_asset_response(
+        "application/json; charset=utf-8",
+        include_bytes!("../docs/openapi.json"),
     )
 }
 
 async fn swagger_ui_css() -> impl IntoResponse {
-    let css = "body{font-family:system-ui,sans-serif;margin:2rem;background:#f8fafc;color:#0f172a}.container{max-width:960px;margin:0 auto}input{width:65%;padding:.5rem;margin-right:.5rem}button{padding:.5rem 1rem}pre{background:#fff;border:1px solid #cbd5e1;padding:1rem;overflow:auto;max-height:70vh}";
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        css,
+    static_asset_response(
+        "text/css; charset=utf-8",
+        include_bytes!("../assets/swagger-ui/swagger-ui.css"),
+    )
+}
+
+async fn swagger_ui_bundle_js() -> impl IntoResponse {
+    static_asset_response(
+        "application/javascript; charset=utf-8",
+        include_bytes!("../assets/swagger-ui/swagger-ui-bundle.js"),
+    )
+}
+
+async fn swagger_ui_standalone_preset_js() -> impl IntoResponse {
+    static_asset_response(
+        "application/javascript; charset=utf-8",
+        include_bytes!("../assets/swagger-ui/swagger-ui-standalone-preset.js"),
+    )
+}
+
+async fn swagger_ui_initializer_js() -> impl IntoResponse {
+    static_asset_response(
+        "application/javascript; charset=utf-8",
+        include_bytes!("../assets/swagger-ui/swagger-initializer.js"),
     )
 }
 
@@ -872,7 +898,13 @@ fn is_public_docs_asset(path: &str, enable_docs: bool) -> bool {
     enable_docs
         && matches!(
             path,
-            "/swagger-ui" | "/swagger-ui/app.js" | "/swagger-ui/style.css"
+            "/swagger-ui"
+                | "/swagger-ui/"
+                | "/swagger-ui/openapi.json"
+                | "/swagger-ui/swagger-ui.css"
+                | "/swagger-ui/swagger-ui-bundle.js"
+                | "/swagger-ui/swagger-ui-standalone-preset.js"
+                | "/swagger-ui/swagger-initializer.js"
         )
 }
 
@@ -881,17 +913,21 @@ async fn request_context(
     mut request: Request<Body>,
     next: Next,
 ) -> Response {
-    let transaction_id = parse_transaction_id(
-        request
-            .headers()
-            .get("x-transaction-id")
-            .and_then(|value| value.to_str().ok()),
-    );
+    let raw_transaction_header = request
+        .headers()
+        .get("x-transaction-id")
+        .and_then(|value| value.to_str().ok());
+    let transaction_id = parse_transaction_id(raw_transaction_header);
     let meta = RequestMeta {
         transaction_id: transaction_id.unwrap_or_else(Uuid::new_v4),
     };
 
-    if transaction_id.is_none() && !is_public_docs_asset(request.uri().path(), state.enable_docs) {
+    let is_mcp_without_header =
+        request.uri().path() == "/api/v1/mcp" && raw_transaction_header.is_none();
+    if transaction_id.is_none()
+        && !is_mcp_without_header
+        && !is_public_docs_asset(request.uri().path(), state.enable_docs)
+    {
         let response = ApiError::validation(
             meta,
             "X-Transaction-ID must contain a UUIDv4.",
@@ -907,12 +943,16 @@ async fn request_context(
 }
 
 async fn normalize_framework_errors(request: Request<Body>, next: Next) -> Response {
+    let is_mcp = request.uri().path() == "/api/v1/mcp";
     let meta = request.extensions().get::<RequestMeta>().copied();
     let response = next.run(request).await;
 
     if let Some(meta) = meta {
         if response.status() == StatusCode::PAYLOAD_TOO_LARGE {
             return ApiError::payload_too_large(meta).into_response();
+        }
+        if is_mcp {
+            return response;
         }
         let is_standard_json = response
             .headers()
@@ -1040,7 +1080,12 @@ pub(super) fn should_preserve_inner_ratelimit(
 }
 
 async fn security_headers(request: Request<Body>, next: Next) -> Response {
+    let is_docs_path = {
+        let path = request.uri().path();
+        path == "/swagger-ui" || path.starts_with("/swagger-ui/")
+    };
     let mut response = next.run(request).await;
+    let use_docs_csp = is_docs_path && response.status().is_success();
     let headers = response.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -1053,7 +1098,11 @@ async fn security_headers(request: Request<Body>, next: Next) -> Response {
     );
     headers.insert(
         HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static("default-src 'self'; frame-ancestors 'none';"),
+        HeaderValue::from_static(if use_docs_csp {
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none';"
+        } else {
+            "default-src 'self'; frame-ancestors 'none';"
+        }),
     );
     headers.insert(
         HeaderName::from_static("strict-transport-security"),
@@ -1452,6 +1501,14 @@ mod tests {
             "/api/v1/purchases/bills",
             "/api/v1/kitchen/items",
             "/api/v1/loyalty/leaderboard",
+            "/api/v1/mcp",
+            "/swagger-ui",
+            "/swagger-ui/",
+            "/swagger-ui/openapi.json",
+            "/swagger-ui/swagger-ui.css",
+            "/swagger-ui/swagger-ui-bundle.js",
+            "/swagger-ui/swagger-ui-standalone-preset.js",
+            "/swagger-ui/swagger-initializer.js",
         ] {
             let entry = paths
                 .get(expected_path)
@@ -1466,5 +1523,245 @@ mod tests {
                 );
             }
         }
+        assert!(
+            !paths.contains_key("/swagger-ui/app.js")
+                && !paths.contains_key("/swagger-ui/style.css"),
+            "legacy placeholder Swagger asset routes must be removed from OpenAPI spec"
+        );
+        for (path, method) in [
+            ("/api/v1/auth/signup", "post"),
+            ("/api/v1/auth/login", "post"),
+            ("/api/v1/auth/refresh", "post"),
+            ("/api/v1/tables", "post"),
+        ] {
+            let req_body = &paths[path][method]["requestBody"];
+            assert_eq!(
+                req_body["required"], true,
+                "expected required requestBody on {method} {path}"
+            );
+            let media = &req_body["content"]["application/json"];
+            assert!(
+                media["schema"].is_object(),
+                "expected JSON schema on {method} {path}"
+            );
+            assert!(
+                media["example"].is_object(),
+                "expected JSON example on {method} {path}"
+            );
+        }
+    }
+
+    fn docs_test_router(enable_docs: bool) -> axum::Router {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/coozy")
+            .expect("test database URL should be valid");
+        let redis =
+            redis::Client::open("redis://127.0.0.1/").expect("test Redis URL should be valid");
+        let tokens = TokenService::new(
+            b"development-only-test-secret-at-least-32-bytes",
+            "coozy-test",
+            "coozy-client-test",
+            900,
+        )
+        .expect("test signing key should be valid");
+        let mut state = AppState::new(pool, redis, tokens, RateLimitConfig::default(), Vec::new());
+        state.enable_docs = enable_docs;
+        super::mounted_routes(state.clone())
+            .layer(axum::middleware::from_fn(super::normalize_framework_errors))
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                super::request_context,
+            ))
+            .layer(axum::middleware::from_fn(super::security_headers))
+    }
+
+    #[tokio::test]
+    async fn swagger_ui_routes_honor_enable_docs_flag() {
+        let disabled_app = docs_test_router(false);
+        let disabled_ui = disabled_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/swagger-ui")
+                    .body(Body::empty())
+                    .expect("valid request"),
+            )
+            .await
+            .expect("router should respond");
+        assert_eq!(
+            disabled_ui.status(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        let disabled_spec = disabled_app
+            .oneshot(
+                Request::builder()
+                    .uri("/swagger-ui/openapi.json")
+                    .header("x-transaction-id", Uuid::new_v4().to_string())
+                    .body(Body::empty())
+                    .expect("valid request"),
+            )
+            .await
+            .expect("router should respond");
+        assert_eq!(disabled_spec.status(), axum::http::StatusCode::NOT_FOUND);
+
+        let enabled_app = docs_test_router(true);
+        for asset_path in [
+            "/swagger-ui",
+            "/swagger-ui/",
+            "/swagger-ui/swagger-ui.css",
+            "/swagger-ui/swagger-ui-bundle.js",
+            "/swagger-ui/swagger-ui-standalone-preset.js",
+            "/swagger-ui/swagger-initializer.js",
+            "/swagger-ui/openapi.json",
+        ] {
+            let response = enabled_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(asset_path)
+                        .body(Body::empty())
+                        .expect("valid request"),
+                )
+                .await
+                .expect("router should respond");
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::OK,
+                "expected 200 OK for {asset_path}"
+            );
+        }
+
+        let html_res = enabled_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/swagger-ui")
+                    .body(Body::empty())
+                    .expect("valid request"),
+            )
+            .await
+            .expect("router should respond");
+        let html_bytes = to_bytes(html_res.into_body(), 16_384)
+            .await
+            .expect("html should fit");
+        let html = String::from_utf8(html_bytes.to_vec()).expect("utf-8 html");
+        for needle in [
+            "/swagger-ui/swagger-ui.css",
+            "/swagger-ui/swagger-ui-bundle.js",
+            "/swagger-ui/swagger-ui-standalone-preset.js",
+            "/swagger-ui/swagger-initializer.js",
+        ] {
+            assert!(
+                html.contains(needle),
+                "missing {needle} in /swagger-ui HTML"
+            );
+        }
+
+        let spec_res = enabled_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/swagger-ui/openapi.json")
+                    .body(Body::empty())
+                    .expect("valid request"),
+            )
+            .await
+            .expect("router should respond");
+        let spec_bytes = to_bytes(spec_res.into_body(), 2 * 1024 * 1024)
+            .await
+            .expect("spec should fit");
+        let spec_json: serde_json::Value =
+            serde_json::from_slice(&spec_bytes).expect("raw OpenAPI spec must be valid JSON");
+        assert_eq!(spec_json["openapi"], "3.1.0");
+        assert!(spec_json["paths"].is_object());
+
+        let protected_spec_res = enabled_app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/openapi.json")
+                    .header("x-transaction-id", Uuid::new_v4().to_string())
+                    .body(Body::empty())
+                    .expect("valid request"),
+            )
+            .await
+            .expect("router should respond");
+        assert_eq!(
+            protected_spec_res.status(),
+            axum::http::StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn security_headers_scope_swagger_ui_csp_without_relaxing_api() {
+        let enabled_app = docs_test_router(true);
+        for path in ["/swagger-ui", "/swagger-ui/swagger-ui.css"] {
+            let response = enabled_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .expect("valid request"),
+                )
+                .await
+                .expect("router should respond");
+            let csp = response
+                .headers()
+                .get("content-security-policy")
+                .and_then(|value| value.to_str().ok())
+                .expect("CSP header must be present");
+            assert!(
+                csp.contains("img-src 'self' data:"),
+                "expected data: image CSP on {path}, got {csp}"
+            );
+            assert!(
+                csp.contains("style-src 'self' 'unsafe-inline'"),
+                "expected inline style CSP on {path}, got {csp}"
+            );
+        }
+
+        let health_res = enabled_app
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header("x-transaction-id", Uuid::new_v4().to_string())
+                    .body(Body::empty())
+                    .expect("valid request"),
+            )
+            .await
+            .expect("router should respond");
+        assert_eq!(
+            health_res
+                .headers()
+                .get("content-security-policy")
+                .and_then(|value| value.to_str().ok()),
+            Some("default-src 'self'; frame-ancestors 'none';")
+        );
+    }
+
+    #[tokio::test]
+    async fn swagger_ui_initializer_disables_external_validator_and_injects_tx_id() {
+        let enabled_app = docs_test_router(true);
+        let res = enabled_app
+            .oneshot(
+                Request::builder()
+                    .uri("/swagger-ui/swagger-initializer.js")
+                    .body(Body::empty())
+                    .expect("valid request"),
+            )
+            .await
+            .expect("router should respond");
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        let bytes = to_bytes(res.into_body(), 16_384)
+            .await
+            .expect("initializer should fit");
+        let js = String::from_utf8(bytes.to_vec()).expect("utf-8 javascript");
+        assert!(
+            js.contains("validatorUrl: null"),
+            "SwaggerUIBundle must disable external validator.swagger.io badge calls"
+        );
+        assert!(js.contains("requestInterceptor"));
+        assert!(js.contains("X-Transaction-ID"));
     }
 }

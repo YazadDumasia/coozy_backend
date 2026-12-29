@@ -47,6 +47,17 @@ impl AuthContext {
         self.roles.contains(role)
     }
 
+    pub(super) fn from_api_key_scopes(cafe_id: i64, scopes: HashSet<String>) -> Self {
+        Self {
+            user_id: 0,
+            cafe_id,
+            user_hash_id: Uuid::nil(),
+            session_hash_id: Uuid::nil(),
+            roles: HashSet::new(),
+            permissions: scopes,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn for_test(user_id: i64, roles: &[&str], permissions: &[&str]) -> Self {
         Self {
@@ -63,7 +74,8 @@ impl AuthContext {
 #[derive(Debug, Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
 struct LoginRequest {
-    #[validate(length(min = 1, max = 100))]
+    #[serde(alias = "email")]
+    #[validate(length(min = 1, max = 255))]
     username: String,
     #[validate(length(min = 1, max = 128))]
     password: String,
@@ -284,12 +296,13 @@ async fn login(
         FROM user_logins u
         JOIN cafes c ON c.id = u.cafe_id
         LEFT JOIN roles r ON r.id = u.role_id
-        WHERE u.username = $1 AND ($2::uuid IS NULL OR c.hash_id = $2)
+        WHERE (u.username = $1 OR LOWER(u.email) = LOWER($1))
+          AND ($2::uuid IS NULL OR c.hash_id = $2)
         ORDER BY u.id
         LIMIT 2
         "#,
     )
-    .bind(&request.username)
+    .bind(request.username.trim())
     .bind(request.cafe_hash_id)
     .fetch_all(&state.pool)
     .await
@@ -2044,5 +2057,18 @@ mod tests {
         let k2 = login_rate_limit_key(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)), cafe, "admin");
         assert_ne!(k1, k2);
         assert!(k1.ends_with(":admin"));
+    }
+
+    #[test]
+    fn login_request_accepts_username_or_email_alias() {
+        let by_username: super::LoginRequest =
+            serde_json::from_str(r#"{"username":"admin","password":"CoozyAdmin#2026!"}"#)
+                .expect("username login JSON should deserialize");
+        assert_eq!(by_username.username, "admin");
+
+        let by_email: super::LoginRequest =
+            serde_json::from_str(r#"{"email":"admin@coozy.local","password":"CoozyAdmin#2026!"}"#)
+                .expect("email login JSON should deserialize");
+        assert_eq!(by_email.username, "admin@coozy.local");
     }
 }

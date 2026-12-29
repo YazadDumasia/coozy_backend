@@ -360,7 +360,7 @@ async fn create_category(
             ));
         }
         None => sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(MAX(position), -1) + 1 \
+            "SELECT COALESCE(MAX(position), -1)::BIGINT + 1 \
              FROM menu_categories WHERE cafe_id = $1",
         )
         .bind(auth.cafe_id)
@@ -750,7 +750,7 @@ async fn create_subcategory(
             ));
         }
         None => sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(MAX(position), -1) + 1 \
+            "SELECT COALESCE(MAX(position), -1)::BIGINT + 1 \
              FROM menu_subcategories WHERE cafe_id = $1 AND category_id = $2",
         )
         .bind(auth.cafe_id)

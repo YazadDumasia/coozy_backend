@@ -60,10 +60,7 @@ pub(super) fn routes(state: AppState) -> Router<AppState> {
 }
 
 fn require_outbox_admin(auth_ctx: &AuthContext, meta: RequestMeta) -> Result<(), ApiError> {
-    if auth_ctx.has_role("superuser")
-        || auth_ctx.has_role("owner")
-        || auth_ctx.has_role("admin")
-    {
+    if auth_ctx.has_role("superuser") || auth_ctx.has_role("owner") || auth_ctx.has_role("admin") {
         Ok(())
     } else {
         Err(ApiError::forbidden(meta))
@@ -99,12 +96,24 @@ async fn list_failed_outbox(
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         items.push(FailedOutboxEvent {
-            event_id: row.try_get("event_id").map_err(|e| ApiError::internal(meta, e))?,
-            event_type: row.try_get("event_type").map_err(|e| ApiError::internal(meta, e))?,
-            aggregate_id: row.try_get("aggregate_id").map_err(|e| ApiError::internal(meta, e))?,
-            attempts: row.try_get("attempts").map_err(|e| ApiError::internal(meta, e))?,
-            last_error: row.try_get("last_error").map_err(|e| ApiError::internal(meta, e))?,
-            created_at: row.try_get("created_at").map_err(|e| ApiError::internal(meta, e))?,
+            event_id: row
+                .try_get("event_id")
+                .map_err(|e| ApiError::internal(meta, e))?,
+            event_type: row
+                .try_get("event_type")
+                .map_err(|e| ApiError::internal(meta, e))?,
+            aggregate_id: row
+                .try_get("aggregate_id")
+                .map_err(|e| ApiError::internal(meta, e))?,
+            attempts: row
+                .try_get("attempts")
+                .map_err(|e| ApiError::internal(meta, e))?,
+            last_error: row
+                .try_get("last_error")
+                .map_err(|e| ApiError::internal(meta, e))?,
+            created_at: row
+                .try_get("created_at")
+                .map_err(|e| ApiError::internal(meta, e))?,
             next_attempt_at: row
                 .try_get("next_attempt_at")
                 .map_err(|e| ApiError::internal(meta, e))?,

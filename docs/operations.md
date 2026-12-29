@@ -89,26 +89,23 @@ TEST_DATABASE_URL='postgres://.../coozy_test' cargo test --test migrations -- --
 
 ## API documentation and metrics
 
-- Swagger-style UI: `GET /swagger-ui`
-- Versioned OpenAPI document: `GET /api/v1/openapi.json`
+- Interactive Swagger UI: `GET /swagger-ui` (with local assets and `/swagger-ui/openapi.json` when `server.enable_docs = true`)
+- Versioned OpenAPI document (authenticated): `GET /api/v1/openapi.json`
 - Prometheus-compatible process, HTTP, DB pool, WebSocket, outbox, and retention metrics: `GET /metrics` (`coozy_http_requests_total`, `coozy_db_pool_connections`, `coozy_ws_active_connections`, `coozy_outbox_events_published_total`, `coozy_retention_deleted_rows_total`, etc.)
 
 ## Docker
 
-Set the JWT signing secret, PostgreSQL password, and Redis password before starting the Compose stack:
+Start the Compose stack with a single command (persistent random credentials are automatically initialized inside the `coozy_secrets` volume when `.env` is absent, or loaded from `.env` / environment when present):
 
 ```bash
-export COOZY__AUTH__JWT_SECRET="$(openssl rand -hex 32)"
-export COOZY_POSTGRES_PASSWORD="$(openssl rand -hex 32)"
-export COOZY_REDIS_PASSWORD="$(openssl rand -hex 32)"
-docker compose up --build
+docker compose up -d --build
 ```
 
 PostgreSQL and Redis data are persisted by Compose volumes. The application runs as an unprivileged container user.
 
 Podman uses the same Compose file and Dockerfile. Install Podman plus a Compose provider (`podman-compose` or `docker-compose`), then run the equivalent `podman compose up --build -d` commands from the README. Keep the PostgreSQL volume for persistence; remove it only when intentionally resetting the local database. Rootless Podman is supported, and the PostgreSQL/Redis ports should remain private outside local development.
 
-The app image uses a dependency-cached Rust build stage, a minimal Debian runtime, a fixed non-root UID, and a read-only root filesystem with only `/tmp` writable. Compose publishes the API on `127.0.0.1:8081` by default (`COOZY_API_PORT` mapped to container port `8080`, with `COOZY_PROFILE=low-resource`), along with loopback-only PostgreSQL and Redis. To test Flutter from another device, set `COOZY_API_BIND_ADDRESS` to the host/LAN address or `0.0.0.0`, then apply a host firewall rule so only trusted devices can reach the published API port.
+The app image uses a BuildKit-cached Rust build stage on Alpine, a minimal Alpine runtime, a fixed non-root UID, and a read-only root filesystem with only `/tmp` writable. Compose publishes the API on `127.0.0.1:8081` by default (`COOZY_API_PORT` mapped to container port `8080`, with `COOZY_PROFILE=low-resource`), along with loopback-only PostgreSQL and Redis. To test Flutter from another device, set `COOZY_API_BIND_ADDRESS` to the host/LAN address or `0.0.0.0`, then apply a host firewall rule so only trusted devices can reach the published API port.
 
 ## One-time administrator bootstrap
 

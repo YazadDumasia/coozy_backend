@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "a7b6d240-9b4a-4e21-8c3e-260000000001",
     "name": "Coozy The Cafe Backend API (v2.7.0-PROD)",
-    "description": "Complete Postman collection for coozy_backend covering Auth & Self-Service, TOTP MFA, Admin/RBAC, API Keys, Webhooks & Integrations, Tables, Menu/Variations/Reviews/Combos, Sold-Out Board, Customers/Loyalty/Reservations, Waitlist, Orders/KDS/SSE Stream, Financial/Invoices/Void-Refunds, POS Shifts & Cash Drawer, Inventory/BOM Recipes/Purchase Bills, Staff Operations, Tax/Discount/App Settings, Audit/Failure Logs, All 21 BI Reports + Demand Insights, All 9 Drill-Downs, Bi-Directional Sync & Conflicts, and Observability.",
+    "description": "Complete Postman collection for coozy_backend.\n\nRecommended Call Order:\n1. 01. Health Check (No Auth): Liveness (/healthz), Readiness (/readyz)\n2. 02. Auth: Run 'Login' first (auto-saves access_token & refresh_token from admin@coozy.local / CoozyAdmin#2026!)\n3. 03-11: Run any Admin, Menu, Tables, Orders, Checkout/Shifts, Inventory, Reports, Sync, or Settings endpoints\n4. 12. Observability (Authenticated): Metrics & OpenAPI Spec\n5. Use 'Refresh Token' when access_token expires (15m), or 'Change Password' (and re-run Login) to update the default password.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "auth": {
@@ -26,19 +26,19 @@
   ],
   "item": [
     {
-      "name": "01. Observability & Docs",
+      "name": "01. Health Check (No Auth)",
+      "description": "Run these first to verify the API, PostgreSQL, and Redis are up before logging in.",
       "item": [
-        { "name": "Liveness (/healthz)", "request": { "auth": { "type": "noauth" }, "method": "GET", "url": "{{base_url}}/healthz" } },
-        { "name": "Readiness (/readyz)", "request": { "auth": { "type": "noauth" }, "method": "GET", "url": "{{base_url}}/readyz" } },
-        { "name": "Metrics (/metrics)", "request": { "method": "GET", "url": "{{base_url}}/metrics" } },
-        { "name": "OpenAPI Spec (/api/v1/openapi.json)", "request": { "method": "GET", "url": "{{base_url}}/api/v1/openapi.json" } }
+        { "name": "1. Liveness (/healthz)", "request": { "auth": { "type": "noauth" }, "method": "GET", "url": "{{base_url}}/healthz" } },
+        { "name": "2. Readiness (/readyz)", "request": { "auth": { "type": "noauth" }, "method": "GET", "url": "{{base_url}}/readyz" } }
       ]
     },
     {
       "name": "02. Auth, Self-Service & TOTP MFA",
+      "description": "Start by running '1. Login' to save access_token and refresh_token automatically.",
       "item": [
         {
-          "name": "Self-Service Cafe Signup",
+          "name": "1. Login (Run First)",
           "event": [
             {
               "listen": "test",
@@ -47,8 +47,10 @@
                 "exec": [
                   "const json = pm.response.json();",
                   "if (json && json.data && json.data.access_token) {",
-                  "  pm.environment.set('access_token', json.data.access_token);",
-                  "  if (json.data.refresh_token) pm.environment.set('refresh_token', json.data.refresh_token);",
+                  "  const store = pm.environment.name ? pm.environment : pm.collectionVariables;",
+                  "  store.set('access_token', json.data.access_token);",
+                  "  if (json.data.refresh_token) store.set('refresh_token', json.data.refresh_token);",
+                  "  if (json.data.cafe_hash_id) store.set('cafe_hash_id', json.data.cafe_hash_id);",
                   "}"
                 ]
               }
@@ -57,38 +59,16 @@
           "request": {
             "auth": { "type": "noauth" },
             "method": "POST",
+            "description": "Logs in using either email or username. Works out of the box with the auto-bootstrapped default admin (admin@coozy.local / CoozyAdmin#2026!) from config/default.toml.",
             "header": [{ "key": "Content-Type", "value": "application/json" }],
-            "body": { "mode": "raw", "raw": "{\n  \"cafe_name\": \"Coozy Downtown\",\n  \"first_name\": \"Alex\",\n  \"last_name\": \"Owner\",\n  \"username\": \"alex_owner\",\n  \"email\": \"alex@coozy.cafe\",\n  \"password\": \"StrongPassword!2026\"\n}" },
-            "url": "{{base_url}}/api/v1/auth/signup"
-          }
-        },
-        {
-          "name": "Login",
-          "event": [
-            {
-              "listen": "test",
-              "script": {
-                "type": "text/javascript",
-                "exec": [
-                  "const json = pm.response.json();",
-                  "if (json && json.data && json.data.access_token) {",
-                  "  pm.environment.set('access_token', json.data.access_token);",
-                  "  if (json.data.refresh_token) pm.environment.set('refresh_token', json.data.refresh_token);",
-                  "}"
-                ]
-              }
-            }
-          ],
-          "request": {
-            "auth": { "type": "noauth" },
-            "method": "POST",
-            "header": [{ "key": "Content-Type", "value": "application/json" }],
-            "body": { "mode": "raw", "raw": "{\n  \"username\": \"owner\",\n  \"password\": \"<password>\"\n}" },
+            "body": { "mode": "raw", "raw": "{\n  \"email\": \"{{admin_email}}\",\n  \"password\": \"{{admin_password}}\",\n  \"device_name\": \"{{device_id}}\"\n}" },
             "url": "{{base_url}}/api/v1/auth/login"
           }
         },
+        { "name": "2. List Active Sessions", "request": { "method": "GET", "url": "{{base_url}}/api/v1/auth/sessions" } },
+        { "name": "3. MFA Status", "request": { "method": "GET", "url": "{{base_url}}/api/v1/auth/mfa/status" } },
         {
-          "name": "Refresh Token",
+          "name": "4. Refresh Token",
           "event": [
             {
               "listen": "test",
@@ -97,8 +77,10 @@
                 "exec": [
                   "const json = pm.response.json();",
                   "if (json && json.data && json.data.access_token) {",
-                  "  pm.environment.set('access_token', json.data.access_token);",
-                  "  if (json.data.refresh_token) pm.environment.set('refresh_token', json.data.refresh_token);",
+                  "  const store = pm.environment.name ? pm.environment : pm.collectionVariables;",
+                  "  store.set('access_token', json.data.access_token);",
+                  "  if (json.data.refresh_token) store.set('refresh_token', json.data.refresh_token);",
+                  "  if (json.data.cafe_hash_id) store.set('cafe_hash_id', json.data.cafe_hash_id);",
                   "}"
                 ]
               }
@@ -113,12 +95,48 @@
           }
         },
         {
+          "name": "Change Password (Revokes Sessions)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"current_password\": \"{{admin_password}}\",\n  \"new_password\": \"NewAdminPass#2026!\",\n  \"confirm_password\": \"NewAdminPass#2026!\"\n}" },
+            "url": "{{base_url}}/api/v1/auth/change-password"
+          }
+        },
+        {
+          "name": "Self-Service Cafe Signup (New Workspace)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json && json.data && json.data.access_token) {",
+                  "  const store = pm.environment.name ? pm.environment : pm.collectionVariables;",
+                  "  store.set('access_token', json.data.access_token);",
+                  "  if (json.data.refresh_token) store.set('refresh_token', json.data.refresh_token);",
+                  "  if (json.data.cafe_hash_id) store.set('cafe_hash_id', json.data.cafe_hash_id);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"cafe_name\": \"Coozy Downtown\",\n  \"first_name\": \"Alex\",\n  \"last_name\": \"Owner\",\n  \"username\": \"alex_owner\",\n  \"email\": \"alex@coozy.cafe\",\n  \"password\": \"StrongPassword!2026\"\n}" },
+            "url": "{{base_url}}/api/v1/auth/signup"
+          }
+        },
+        {
           "name": "Forgot Password",
           "request": {
             "auth": { "type": "noauth" },
             "method": "POST",
             "header": [{ "key": "Content-Type", "value": "application/json" }],
-            "body": { "mode": "raw", "raw": "{\n  \"email\": \"alex@coozy.cafe\"\n}" },
+            "body": { "mode": "raw", "raw": "{\n  \"email\": \"{{admin_email}}\"\n}" },
             "url": "{{base_url}}/api/v1/auth/forgot-password"
           }
         },
@@ -132,18 +150,6 @@
             "url": "{{base_url}}/api/v1/auth/reset-password"
           }
         },
-        { "name": "List Active Sessions", "request": { "method": "GET", "url": "{{base_url}}/api/v1/auth/sessions" } },
-        { "name": "Revoke Session", "request": { "method": "DELETE", "url": "{{base_url}}/api/v1/auth/sessions/{{session_id}}" } },
-        {
-          "name": "Change Password",
-          "request": {
-            "method": "POST",
-            "header": [{ "key": "Content-Type", "value": "application/json" }],
-            "body": { "mode": "raw", "raw": "{\n  \"current_password\": \"<old>\",\n  \"new_password\": \"<new>\",\n  \"confirm_password\": \"<new>\"\n}" },
-            "url": "{{base_url}}/api/v1/auth/change-password"
-          }
-        },
-        { "name": "MFA Status", "request": { "method": "GET", "url": "{{base_url}}/api/v1/auth/mfa/status" } },
         { "name": "MFA Setup", "request": { "method": "POST", "url": "{{base_url}}/api/v1/auth/mfa/setup" } },
         {
           "name": "MFA Enable",
@@ -154,7 +160,8 @@
             "url": "{{base_url}}/api/v1/auth/mfa/enable"
           }
         },
-        { "name": "Logout (Revoke Session)", "request": { "method": "POST", "url": "{{base_url}}/api/v1/auth/logout" } }
+        { "name": "Revoke Session", "request": { "method": "DELETE", "url": "{{base_url}}/api/v1/auth/sessions/{{session_id}}" } },
+        { "name": "Logout (Revoke Current Session)", "request": { "method": "POST", "url": "{{base_url}}/api/v1/auth/logout" } }
       ]
     },
     {
@@ -393,6 +400,25 @@
         { "name": "List Payment Methods", "request": { "method": "GET", "url": "{{base_url}}/api/v1/settings/payment-methods" } },
         { "name": "List App Settings", "request": { "method": "GET", "url": "{{base_url}}/api/v1/settings/app" } }
       ]
+    },
+    {
+      "name": "12. Observability & Docs (Authenticated)",
+      "description": "Requires Bearer access_token (run 02. Auth -> 1. Login first).",
+      "item": [
+        { "name": "Metrics (/metrics)", "request": { "method": "GET", "url": "{{base_url}}/metrics" } },
+        { "name": "OpenAPI Spec (/api/v1/openapi.json)", "request": { "method": "GET", "url": "{{base_url}}/api/v1/openapi.json" } }
+      ]
     }
+  ],
+  "variable": [
+    { "key": "base_url", "value": "http://localhost:8081", "type": "string" },
+    { "key": "admin_email", "value": "admin@coozy.local", "type": "string" },
+    { "key": "admin_password", "value": "CoozyAdmin#2026!", "type": "secret" },
+    { "key": "access_token", "value": "", "type": "secret" },
+    { "key": "refresh_token", "value": "", "type": "secret" },
+    { "key": "api_key", "value": "", "type": "secret" },
+    { "key": "cafe_id", "value": "1", "type": "string" },
+    { "key": "cafe_hash_id", "value": "", "type": "string" },
+    { "key": "device_id", "value": "pos-device-01", "type": "string" }
   ]
 }

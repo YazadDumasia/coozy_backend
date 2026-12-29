@@ -139,7 +139,7 @@ async fn create_table(
         position
     } else {
         sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(MAX(sort_order_index), -1) + 1 \
+            "SELECT COALESCE(MAX(sort_order_index), -1)::BIGINT + 1 \
              FROM table_info WHERE cafe_id = $1",
         )
         .bind(auth.cafe_id)

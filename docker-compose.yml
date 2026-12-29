@@ -1,43 +1,101 @@
 services:
+  secrets:
+    image: alpine:3.23
+    mem_limit: 32m
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - sh
+      - -ec
+      - |
+        umask 022
+        for name in postgres_password redis_password jwt_secret; do
+          path="/run/coozy-secrets/$$name"
+          if [ ! -s "$$path" ]; then
+            od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > "$$path"
+            chmod 444 "$$path"
+          fi
+        done
+    volumes:
+      - coozy_secrets:/run/coozy-secrets
+    restart: "no"
+
   postgres:
     image: postgres:19-alpine
-    command: ["postgres", "-c", "shared_buffers=32MB", "-c", "max_connections=25"]
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ -z "$${POSTGRES_PASSWORD:-}" ]; then
+          export POSTGRES_PASSWORD="$$(cat /run/coozy-secrets/postgres_password)"
+        fi
+        exec docker-entrypoint.sh "$$@"
+      - --
+    command:
+      [
+        "postgres",
+        "-c", "shared_buffers=32MB",
+        "-c", "max_connections=25",
+        "-c", "work_mem=4MB",
+        "-c", "maintenance_work_mem=32MB",
+      ]
     mem_limit: ${COOZY_POSTGRES_MEM_LIMIT:-192m}
     environment:
-      POSTGRES_DB: coozy
+      POSTGRES_DB: ${COOZY_POSTGRES_DB:-coozythecafe}
       POSTGRES_USER: coozy
-      POSTGRES_PASSWORD: ${COOZY_POSTGRES_PASSWORD:?set COOZY_POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${COOZY_POSTGRES_PASSWORD:-}
     ports:
       - "127.0.0.1:${COOZY_POSTGRES_PORT:-5433}:5432"
     volumes:
       - coozy_postgres:/var/lib/postgresql
+      - coozy_secrets:/run/coozy-secrets:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U coozy -d coozy"]
-      interval: 5s
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "coozy", "-d", "coozythecafe"]
+      interval: 3s
       timeout: 3s
       retries: 20
+      start_period: 5s
+    restart: on-failure:5
 
   redis:
-    image: redis:8-alpine
-    command: ["sh", "-c", "exec redis-server --appendonly yes --maxmemory 48mb --maxmemory-policy allkeys-lru --requirepass \"$$REDISCLI_AUTH\""]
-    mem_limit: ${COOZY_REDIS_MEM_LIMIT:-64m}
+    image: redis:7.2.17-alpine
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
+    command:
+      - sh
+      - -ec
+      - |
+        if [ -z "$${REDISCLI_AUTH:-}" ]; then
+          export REDISCLI_AUTH="$$(cat /run/coozy-secrets/redis_password)"
+        fi
+        exec redis-server --appendonly yes --maxmemory 48mb --maxmemory-policy allkeys-lru --requirepass "$$REDISCLI_AUTH"
+    mem_limit: ${COOZY_REDIS_MEM_LIMIT:-96m}
     environment:
-      REDISCLI_AUTH: ${COOZY_REDIS_PASSWORD:?set COOZY_REDIS_PASSWORD}
+      REDISCLI_AUTH: ${COOZY_REDIS_PASSWORD:-}
     ports:
       - "127.0.0.1:${COOZY_REDIS_PORT:-6380}:6379"
+    volumes:
+      - coozy_redis:/data
+      - coozy_secrets:/run/coozy-secrets:ro
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDISCLI_AUTH:-$$(cat /run/coozy-secrets/redis_password)}\" redis-cli ping | grep -qx PONG"]
+      interval: 3s
       timeout: 3s
       retries: 20
+      start_period: 5s
+    restart: on-failure:5
 
   api:
     image: coozy-backend:local
-    build:
-      context: .
-      dockerfile: Dockerfile
+    build: .
     mem_limit: ${COOZY_API_MEM_LIMIT:-160m}
     depends_on:
+      secrets:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -46,23 +104,44 @@ services:
       COOZY_PROFILE: ${COOZY_PROFILE:-low-resource}
       COOZY__SERVER__HOST: 0.0.0.0
       COOZY__SERVER__PORT: 8080
-      COOZY__SERVER__ENABLE_DOCS: ${COOZY__SERVER__ENABLE_DOCS:-false}
-      COOZY__DATABASE__URL: postgres://coozy:${COOZY_POSTGRES_PASSWORD:?set COOZY_POSTGRES_PASSWORD}@postgres:5432/coozy
-      COOZY__REDIS__URL: redis://:${COOZY_REDIS_PASSWORD:?set COOZY_REDIS_PASSWORD}@redis:6379
-      COOZY__AUTH__JWT_SECRET: ${COOZY__AUTH__JWT_SECRET:?set COOZY__AUTH__JWT_SECRET}
+      COOZY__SERVER__ENABLE_DOCS: ${COOZY__SERVER__ENABLE_DOCS:-true}
+      COOZY_POSTGRES_DB: ${COOZY_POSTGRES_DB:-coozythecafe}
+      COOZY_POSTGRES_PASSWORD: ${COOZY_POSTGRES_PASSWORD:-}
+      COOZY_REDIS_PASSWORD: ${COOZY_REDIS_PASSWORD:-}
+      COOZY__AUTH__JWT_SECRET: ${COOZY__AUTH__JWT_SECRET:-}
       COOZY__AUTH__JWT_ISSUER: coozy-backend
       COOZY__AUTH__JWT_AUDIENCE: coozy-flutter
     ports:
       - "${COOZY_API_BIND_ADDRESS:-127.0.0.1}:${COOZY_API_PORT:-8081}:8080"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "wget",
+          "-q",
+          "--spider",
+          "-T", "2",
+          "--header=X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174000",
+          "http://127.0.0.1:8080/healthz",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
     init: true
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m
+    volumes:
+      - coozy_secrets:/run/coozy-secrets:ro
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     stop_grace_period: 30s
+    restart: on-failure:5
 
 volumes:
   coozy_postgres:
+  coozy_redis:
+  coozy_secrets:

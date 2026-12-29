@@ -493,7 +493,55 @@
           "authentication"
         ],
         "summary": "Authenticate user and issue JWT + refresh token (with optional TOTP/recovery challenge)",
-        "security": []
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "username",
+                  "password"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "username": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "cafe_hash_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "device_name": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "totp_code": {
+                    "type": "string",
+                    "maxLength": 12
+                  },
+                  "recovery_code": {
+                    "type": "string",
+                    "maxLength": 32
+                  }
+                }
+              },
+              "example": {
+                "username": "owner",
+                "password": "StrongLocalPassword123!",
+                "device_name": "local-swagger"
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/auth/logout": {
@@ -550,7 +598,31 @@
           "authentication"
         ],
         "summary": "Rotate refresh token and issue new access token",
-        "security": []
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "refresh_token"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "refresh_token": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  }
+                }
+              },
+              "example": {
+                "refresh_token": "<refresh-token>"
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/auth/register": {
@@ -602,7 +674,89 @@
           "authentication"
         ],
         "summary": "Self-service workspace signup (creates cafe, owner, profile, defaults, session)",
-        "security": []
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "cafe_name",
+                  "first_name",
+                  "last_name",
+                  "username",
+                  "email",
+                  "password"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "cafe_name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "first_name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "last_name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "username": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 100
+                  },
+                  "email": {
+                    "type": "string",
+                    "format": "email",
+                    "maxLength": 255
+                  },
+                  "phone_number": {
+                    "type": "string",
+                    "maxLength": 30
+                  },
+                  "iso_code": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 10,
+                    "default": "+91"
+                  },
+                  "password": {
+                    "type": "string",
+                    "minLength": 12,
+                    "maxLength": 128
+                  },
+                  "device_name": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "city": {
+                    "type": "string",
+                    "maxLength": 100
+                  },
+                  "state": {
+                    "type": "string",
+                    "maxLength": 100
+                  }
+                }
+              },
+              "example": {
+                "cafe_name": "Coozy Cafe",
+                "first_name": "Cafe",
+                "last_name": "Owner",
+                "username": "owner",
+                "email": "owner@example.com",
+                "password": "StrongLocalPassword123!",
+                "device_name": "local-swagger"
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/checkout/calculate": {
@@ -1863,6 +2017,14 @@
           "notifications"
         ],
         "summary": "Mark all notifications as read"
+      }
+    },
+    "/api/v1/mcp": {
+      "post": {
+        "tags": [
+          "mcp"
+        ],
+        "summary": "Model Context Protocol (MCP) stateless Streamable HTTP JSON-RPC endpoint for read-only global queries and snapshot-consistent sync deltas"
       }
     },
     "/api/v1/notifications/stream": {
@@ -3213,7 +3375,51 @@
         "tags": [
           "tables"
         ],
-        "summary": "Create dining table"
+        "summary": "Create dining table",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "table_no",
+                  "nos_of_chairs"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "table_label": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100
+                  },
+                  "table_no": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 50
+                  },
+                  "color_value": {
+                    "type": "string",
+                    "maxLength": 20
+                  },
+                  "nos_of_chairs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100
+                  },
+                  "position": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "example": {
+                "table_no": "T1",
+                "table_label": "Window",
+                "nos_of_chairs": 4
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/tables/reorder": {
@@ -3494,20 +3700,56 @@
         "tags": [
           "observability"
         ],
-        "summary": "Interactive Swagger UI wrapper page",
+        "summary": "Interactive Swagger UI documentation page",
         "security": []
       }
     },
-    "/swagger-ui/app.js": {
+    "/swagger-ui/": {
       "get": {
         "tags": [
           "observability"
         ],
-        "summary": "Swagger UI frontend script asset",
+        "summary": "Interactive Swagger UI documentation page (trailing slash)",
         "security": []
       }
     },
-    "/swagger-ui/style.css": {
+    "/swagger-ui/openapi.json": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Raw OpenAPI 3.1.0 specification for Swagger UI",
+        "security": []
+      }
+    },
+    "/swagger-ui/swagger-initializer.js": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Swagger UI initializer script (auto-injects X-Transaction-ID)",
+        "security": []
+      }
+    },
+    "/swagger-ui/swagger-ui-bundle.js": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Swagger UI bundle JavaScript asset",
+        "security": []
+      }
+    },
+    "/swagger-ui/swagger-ui-standalone-preset.js": {
+      "get": {
+        "tags": [
+          "observability"
+        ],
+        "summary": "Swagger UI standalone preset JavaScript asset",
+        "security": []
+      }
+    },
+    "/swagger-ui/swagger-ui.css": {
       "get": {
         "tags": [
           "observability"

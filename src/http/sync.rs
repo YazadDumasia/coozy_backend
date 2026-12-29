@@ -2878,16 +2878,16 @@ async fn update_sync_queue_item(
     Ok(())
 }
 
-struct PullEntitySpec {
-    entity_type: &'static str,
-    permission: &'static str,
-    hash_select: &'static str,
-    ts_expr: &'static str,
-    from_clause: &'static str,
-    select_cols: &'static str,
+pub(super) struct PullEntitySpec {
+    pub(super) entity_type: &'static str,
+    pub(super) permission: &'static str,
+    pub(super) hash_select: &'static str,
+    pub(super) ts_expr: &'static str,
+    pub(super) from_clause: &'static str,
+    pub(super) select_cols: &'static str,
 }
 
-const PULL_ENTITY_SPECS: &[PullEntitySpec] = &[
+pub(super) const PULL_ENTITY_SPECS: &[PullEntitySpec] = &[
     PullEntitySpec {
         entity_type: "table_info",
         permission: "tables:read",
@@ -3146,7 +3146,7 @@ const PULL_ENTITY_SPECS: &[PullEntitySpec] = &[
     },
 ];
 
-fn has_pull_permission(auth: &AuthContext, required: &str) -> bool {
+pub(super) fn has_pull_permission(auth: &AuthContext, required: &str) -> bool {
     auth.has_permission(required) || auth.has_permission("sync:read")
 }
 
@@ -3737,7 +3737,7 @@ fn validate_batch_identity(
     Ok(())
 }
 
-fn require_sync_permission(
+pub(super) fn require_sync_permission(
     auth: &AuthContext,
     permission: &str,
     meta: RequestMeta,
@@ -3797,7 +3797,7 @@ mod tests {
     }
 }
 
-fn transform_snapshot_row(value: Value) -> Value {
+pub(super) fn transform_snapshot_row(value: Value) -> Value {
     match value {
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());

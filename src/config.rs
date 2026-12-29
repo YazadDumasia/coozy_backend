@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use config::{Config, Environment, File};
 use serde::Deserialize;
 use thiserror::Error;
+use validator::ValidateEmail;
 
 #[derive(Clone, Deserialize)]
 pub struct AppConfig {
@@ -13,6 +14,8 @@ pub struct AppConfig {
     pub rate_limit: RateLimitConfig,
     #[serde(default)]
     pub search: SearchConfig,
+    #[serde(default)]
+    pub bootstrap: BootstrapConfig,
 }
 
 #[derive(Clone, Deserialize)]
@@ -99,6 +102,32 @@ impl Default for SearchConfig {
             max_suggestion_limit: 25,
             fuzzy_min_chars: 3,
             max_query_tokens: 8,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(default)]
+pub struct BootstrapConfig {
+    pub enabled: bool,
+    pub cafe_name: String,
+    pub first_name: String,
+    pub last_name: String,
+    pub username: String,
+    pub email: String,
+    pub password: String,
+}
+
+impl Default for BootstrapConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cafe_name: "Coozy Cafe".to_owned(),
+            first_name: "Cafe".to_owned(),
+            last_name: "Admin".to_owned(),
+            username: "admin".to_owned(),
+            email: "admin@coozy.local".to_owned(),
+            password: String::new(),
         }
     }
 }
@@ -302,6 +331,58 @@ impl AppConfig {
                     .to_owned(),
             ));
         }
+        if self.bootstrap.enabled {
+            let cafe_name = self.bootstrap.cafe_name.trim();
+            let first_name = self.bootstrap.first_name.trim();
+            let last_name = self.bootstrap.last_name.trim();
+            let username = self.bootstrap.username.trim();
+            let email = self.bootstrap.email.trim();
+            let password = &self.bootstrap.password;
+
+            if cafe_name.is_empty() || cafe_name.chars().count() > 200 {
+                return Err(ConfigError::Invalid(
+                    "bootstrap.cafe_name must be 1..=200 characters when bootstrap.enabled is true"
+                        .to_owned(),
+                ));
+            }
+            if first_name.is_empty()
+                || first_name.chars().count() > 100
+                || last_name.is_empty()
+                || last_name.chars().count() > 100
+            {
+                return Err(ConfigError::Invalid(
+                    "bootstrap.first_name and bootstrap.last_name must be 1..=100 characters"
+                        .to_owned(),
+                ));
+            }
+            if username.len() < 3
+                || username.len() > 100
+                || !username
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                return Err(ConfigError::Invalid(
+                    "bootstrap.username must be 3..=100 ASCII characters (letters, digits, '.', '_', '-')".to_owned(),
+                ));
+            }
+            if email.is_empty() || email.len() > 255 || !email.validate_email() {
+                return Err(ConfigError::Invalid(
+                    "bootstrap.email must be a valid email address".to_owned(),
+                ));
+            }
+            if password.len() < 12 || password.len() > 128 {
+                return Err(ConfigError::Invalid(
+                    "bootstrap.password must be 12..=128 characters when bootstrap.enabled is true"
+                        .to_owned(),
+                ));
+            }
+            if password == username || password.eq_ignore_ascii_case(email) {
+                return Err(ConfigError::Invalid(
+                    "bootstrap.password must not match bootstrap.username or bootstrap.email"
+                        .to_owned(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -407,5 +488,21 @@ mod tests {
 
         settings.search.fuzzy_min_chars = 1;
         assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn validate_checks_bootstrap_config_only_when_enabled() {
+        let mut settings = AppConfig::load_with_profile(Some("low-resource"))
+            .expect("low-resource profile should load");
+        settings.database.url = "postgres://localhost/coozy".to_owned();
+        settings.auth.jwt_secret = "a-secure-test-secret-with-at-least-32-bytes".to_owned();
+        assert!(settings.bootstrap.enabled);
+        assert!(settings.validate().is_ok());
+
+        settings.bootstrap.password = "short".to_owned();
+        assert!(settings.validate().is_err());
+
+        settings.bootstrap.enabled = false;
+        assert!(settings.validate().is_ok());
     }
 }

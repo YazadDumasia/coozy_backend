@@ -1,4 +1,4 @@
-mod analytics;
+pub(super) mod analytics;
 mod drill_down;
 mod forecasting;
 
@@ -238,7 +238,7 @@ async fn report(
     ))
 }
 
-async fn top_selling_items_report(
+pub(super) async fn top_selling_items_report(
     pool: &PgPool,
     auth: &AuthContext,
     query: &ReportQuery,
@@ -360,7 +360,7 @@ async fn top_selling_items_report(
     }))
 }
 
-async fn demand_insights_report(
+pub(super) async fn demand_insights_report(
     pool: &PgPool,
     auth: &AuthContext,
     query: &ReportQuery,

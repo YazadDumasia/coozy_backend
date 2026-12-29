@@ -103,6 +103,13 @@ struct ErrorBody {
 }
 
 impl ApiError {
+    pub(crate) fn is_transient_or_internal(&self) -> bool {
+        matches!(
+            self.kind,
+            ErrorKind::Internal | ErrorKind::ServiceUnavailable
+        )
+    }
+
     pub(crate) fn sync_failure(&self) -> (&'static str, &'static str) {
         match self.kind {
             ErrorKind::Validation | ErrorKind::InsufficientStock => (

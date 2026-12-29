@@ -48,3 +48,12 @@ suggestion_limit = 10
 max_suggestion_limit = 25
 fuzzy_min_chars = 3
 max_query_tokens = 8
+
+[bootstrap]
+enabled = true
+cafe_name = "Coozy Cafe"
+first_name = "Cafe"
+last_name = "Admin"
+username = "admin"
+email = "admin@coozy.local"
+password = "CoozyAdmin#2026!"

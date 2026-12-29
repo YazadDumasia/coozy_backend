@@ -2,6 +2,145 @@
 
 Production-oriented Rust backend for Coozy The Cafe. It uses Axum, Tokio, PostgreSQL, SQLx, Redis, Argon2id, JWT, and structured tracing.
 
+## Beginner's Step-by-Step Guide (Download → Rust Build → Docker Build → Swagger)
+
+If you are new to this project, follow these steps in order to download the repository, build the Rust project, build and start the Docker stack, generate an access token, and open Swagger UI.
+
+### Step 1: Download the repository
+
+Install **Git** and **Docker Engine with Docker Compose v2** (install **Rust stable** as well if you want to build and test directly on your host in Step 2; Docker itself builds inside containers, so host Rust is optional).
+
+```bash
+git clone https://github.com/YazadDumasia/coozy_backend.git
+cd coozy_backend
+```
+
+Verify your tools:
+
+```bash
+git --version
+docker --version
+docker compose version
+rustc --version        # optional: only needed for Step 2 host builds
+```
+
+### Step 2: Build and check the Rust project (host build)
+
+*(Optional if you only want to run via Docker in Step 3.)* Compile the crate, run the unit/HTTP contract tests, lint with Clippy, and produce the optimized local binary in `target/release/coozy_backend`:
+
+```bash
+cargo check --all-targets
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release
+```
+
+### Step 3: Build the `Dockerfile` and run Docker locally
+
+#### How [`Dockerfile`](./Dockerfile) builds the image
+
+[`Dockerfile`](./Dockerfile) uses a minimal **2-stage BuildKit build** (`~34.5 MB` final runtime image):
+
+1. **`builder` stage (`rust:1.93-alpine`)**: copies `Cargo.toml`, `Cargo.lock`, `src/`, `assets/`, and `docs/openapi.json` (skipping unrelated docs/tests via [`.dockerignore`](./.dockerignore)), runs `cargo build --release --locked` with persistent BuildKit cache mounts (`/usr/local/cargo/registry`, `/usr/local/cargo/git`, `/app/target`), and extracts `/tmp/coozy_backend`.
+2. **`runtime` stage (`alpine:3.23`)**: creates non-root user `coozy` (`10001:10001`), copies only the compiled `coozy_backend` binary, [`config/`](./config), and [`scripts/docker-entrypoint.sh`](./scripts/docker-entrypoint.sh), mounts `/tmp` writable while keeping the container root filesystem read-only, and exposes port `8080`.
+
+#### Build and start the full stack in one command
+
+```bash
+docker compose up -d --build
+```
+
+(To build only the API image first without starting containers, run `docker build -t coozy-backend:local .` or `docker compose build api`.)
+
+What `docker compose up -d --build` does automatically:
+1. A lightweight `secrets` init container (`alpine:3.23`) generates persistent random credentials (`postgres_password`, `redis_password`, `jwt_secret`) inside the `coozy_secrets` Docker volume if you have not created a `.env` file.
+2. `postgres` (`postgres:19-alpine`, database `coozythecafe`) and `redis` (`redis:7.2.17-alpine`) start and pass healthchecks.
+3. The `api` container starts, connects to PostgreSQL and Redis, automatically applies all **14 embedded migrations** (`72` tables), seeds the RBAC catalog (**8 roles** and **27 permissions**), provisions the default cafe and administrator account from [`config/default.toml`](./config/default.toml) (`[bootstrap]`) if no admin exists yet, and enables Swagger UI (`COOZY__SERVER__ENABLE_DOCS=true` by default in [`docker-compose.yml`](./docker-compose.yml)).
+
+Wait ~10–15 seconds, then verify every service is `(healthy)`:
+
+```bash
+docker compose ps
+docker compose logs -f api
+```
+
+Default loopback ports exposed on your machine (override in `.env` if needed):
+- **API & Swagger UI**: `http://localhost:8081` (`127.0.0.1:8081` → container `8080`, `COOZY_PROFILE=low-resource`)
+- **PostgreSQL 19**: `127.0.0.1:5433` (`COOZY_POSTGRES_PORT` → container `5432`)
+- **Redis 7.2.17**: `127.0.0.1:6380` (`COOZY_REDIS_PORT` → container `6379`)
+
+If you just added your user to the `docker` group and get a permission error on `/var/run/docker.sock` in your current terminal:
+
+```bash
+newgrp docker <<< "docker compose up -d --build"
+```
+
+Common Docker lifecycle commands:
+
+```bash
+docker compose build api && docker compose up -d api   # Rebuild & restart API after code edits
+docker compose down                                   # Stop containers (keeps DB, Redis, & secret volumes)
+docker compose down -v                                # Stop containers AND wipe volumes (fresh DB reset)
+```
+
+> **Note on `.env`:** You do **not** need `.env` for Docker. If you create one with `./scripts/setup-local.sh`, avoid overwriting `COOZY_POSTGRES_PASSWORD` later while keeping the old `coozy_postgres` volume (PostgreSQL only initializes the password when creating the volume the first time). For a Flutter emulator or trusted LAN device, set `COOZY_API_BIND_ADDRESS=0.0.0.0` in `.env` and restrict access with your host firewall.
+
+### Step 4: Default administrator login & generating tokens
+
+On first startup, `[bootstrap]` in [`config/default.toml`](./config/default.toml) automatically creates the initial cafe (`Coozy Cafe`), default payment modes (`Cash`, `Card`, `UPI`), and an `Owner` administrator account if no admin exists yet (restarts and rebuilds skip this step once an admin exists, preserving any password changes):
+
+- **Email:** `admin@coozy.local` (or **Username:** `admin`)
+- **Default password:** `CoozyAdmin#2026!`
+
+> **Security:** Change this initial password right after your first login via `POST /api/v1/auth/change-password` (or override the `[bootstrap]` defaults via `COOZY__BOOTSTRAP__*` before first boot).
+
+You can log in directly inside **Swagger UI** or via `curl` (or create an additional cafe via `POST /api/v1/auth/signup`):
+
+- **Option A — Log in & authorize directly in Swagger UI:**
+  1. Open <http://localhost:8081/swagger-ui> in your browser.
+  2. Expand **`authentication` → `POST /api/v1/auth/login`** → click **Try it out** → sign in with `"username": "admin@coozy.local"` (or `"admin"`) and `"password": "CoozyAdmin#2026!"` → click **Execute** (Swagger UI automatically injects `X-Transaction-ID`).
+  3. Copy `data.access_token` from the response, click **Authorize** at the top right, paste the token under **`bearerAuth`**, and click **Authorize**.
+  4. *(Recommended)* Update your password via **`POST /api/v1/auth/change-password`**.
+
+- **Option B — Log in via `curl` (optional CLI flow):**
+
+  1. Verify liveness and readiness:
+
+     ```bash
+     curl -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174003' \
+       http://localhost:8081/healthz
+
+     curl -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174004' \
+       http://localhost:8081/readyz
+     ```
+
+  2. Log in (`POST /api/v1/auth/login`) with your email or username to get a JWT `access_token` (`15m` TTL) and `refresh_token` (`7d` TTL):
+
+     ```bash
+     LOGIN_JSON="$(curl -sS -X POST http://localhost:8081/api/v1/auth/login \
+       -H 'Content-Type: application/json' \
+       -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174000' \
+       -d '{
+         "email": "admin@coozy.local",
+         "password": "CoozyAdmin#2026!",
+         "device_name": "local-swagger"
+       }')"
+
+     export ACCESS_TOKEN="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["access_token"])' <<<"$LOGIN_JSON")"
+     export REFRESH_TOKEN="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["refresh_token"])' <<<"$LOGIN_JSON")"
+     echo "$ACCESS_TOKEN"
+     ```
+
+   *(To register a separate cafe/owner workspace instead, call `POST /api/v1/auth/signup`; see [token section below](#api-testing-token-generation-and-swagger-ui) for both flows.)*
+
+### Step 5: Test endpoints in Swagger UI (or Postman)
+
+1. In <http://localhost:8081/swagger-ui> (after signing up/logging in and clicking **Authorize** in Step 4), expand any endpoint such as **`tables` → `POST /api/v1/tables`** or **`GET /api/v1/tables`**, click **Try it out**, and click **Execute**.
+   - Swagger UI loads the OpenAPI 3.1.0 specification from `/swagger-ui/openapi.json` and automatically attaches a UUIDv4 `X-Transaction-ID` on every **Execute** request.
+2. For saved collection runs in **Postman**, import [`docs/coozy_backend.postman_collection.json`](./docs/coozy_backend.postman_collection.json) (includes built-in collection variables for `base_url = http://localhost:8081` and the default admin credentials; optionally also import [`docs/coozy_backend.postman_environment.json`](./docs/coozy_backend.postman_environment.json) or [`docs/coozy_backend.postman_globals.json`](./docs/coozy_backend.postman_globals.json)). Run **`01. Health Check (No Auth)`** → **`02. Auth → 1. Login (Run First)`**, then any endpoint in folders **03–12**.
+
+Default database pool/timeouts and rate limits live in [`config/default.toml`](./config/default.toml) (with the constrained-host profile in [`config/low-resource.toml`](./config/low-resource.toml)), overridable via `COOZY__SECTION__KEY` environment variables. See [operations](./docs/operations.md) for backup scripts and production operations.
+
 ## Features
 
 - Rust-managed PostgreSQL migrations and idempotent role/permission seeders
@@ -21,66 +160,15 @@ Production-oriented Rust backend for Coozy The Cafe. It uses Axum, Tokio, Postgr
 
 ## Requirements
 
-- Rust stable
-- PostgreSQL 19 or compatible (18+ uses `/var/lib/postgresql` volume mount)
-- Redis 8 or compatible
-- Docker Engine with Docker Compose, or Podman with a Compose provider, for containerized setup
-
-## Quick start with Docker
-
-Generate the JWT, PostgreSQL, and Redis secrets, then start PostgreSQL, Redis, and the API:
-
-```bash
-export COOZY__AUTH__JWT_SECRET="$(openssl rand -hex 32)"
-export COOZY_POSTGRES_PASSWORD="$(openssl rand -hex 32)"
-export COOZY_REDIS_PASSWORD="$(openssl rand -hex 32)"
-docker compose up --build
-```
-
-The API listens on `http://localhost:8081` by default (`COOZY_API_PORT` defaults to `8081` on the host, mapped to container port `8080`, with `COOZY_PROFILE=low-resource` enabled).
-
-Default loopback host ports (overridable in `.env` so they do not conflict with local services):
-- **API**: `127.0.0.1:8081` (`COOZY_API_PORT`)
-- **PostgreSQL 19**: `127.0.0.1:5433` (`COOZY_POSTGRES_PORT`, mapped to container `5432`)
-- **Redis 8**: `127.0.0.1:6380` (`COOZY_REDIS_PORT`, mapped to container `6379`)
-
-To run in the background without attaching logs:
-
-```bash
-docker compose up -d
-```
-
-If you just added your user to the `docker` group and get a permission error on `/var/run/docker.sock` in the current terminal:
-
-```bash
-newgrp docker <<< "docker compose up -d"
-```
-
-The Compose API port binds to `127.0.0.1` by default; PostgreSQL and Redis are also loopback-only. For a Flutter emulator or trusted LAN device, set `COOZY_API_BIND_ADDRESS=0.0.0.0` in `.env` and restrict access with the host firewall.
-
-Default database pool/timeouts and rate limits are in [`config/default.toml`](./config/default.toml) (with a constrained-host profile in [`config/low-resource.toml`](./config/low-resource.toml)) and can be overridden with `COOZY__SECTION__KEY` environment variables. For database backup requirements, the encrypted daily backup script, and the reason sharding is not enabled before capacity justifies it, see [operations](./docs/operations.md).
-
-Stop the services:
-
-```bash
-docker compose down
-```
-
-Stop services and delete the PostgreSQL volume:
-
-```bash
-docker compose down -v
-```
+- Docker Engine with Docker Compose v2, or Podman with a Compose provider, for containerized setup (no local Rust, PostgreSQL, or Redis required)
+- Rust stable, PostgreSQL 19 or compatible (18+ uses `/var/lib/postgresql` volume mount), and Redis 7.2.17 / 8 or compatible for native/bare-metal development
 
 ## Quick start with Podman
 
-The same `docker-compose.yml` and Dockerfile work with Podman. `podman compose` delegates to an installed Compose provider (`podman-compose` or `docker-compose`), so use a provider that supports `depends_on.condition: service_healthy`; check the selected provider before starting:
+The same `docker-compose.yml` and Dockerfile work with Podman. `podman compose` delegates to an installed Compose provider (`podman-compose` or `docker-compose`), so use a provider that supports `depends_on.condition: service_healthy` and `service_completed_successfully`; check the selected provider before starting:
 
 ```bash
 podman compose version
-export COOZY__AUTH__JWT_SECRET="$(openssl rand -hex 32)"
-export COOZY_POSTGRES_PASSWORD="$(openssl rand -hex 32)"
-export COOZY_REDIS_PASSWORD="$(openssl rand -hex 32)"
 podman compose up --build -d
 podman compose ps
 podman compose logs -f api
@@ -103,12 +191,62 @@ Update at least these values in `.env`:
 ```dotenv
 COOZY_PROFILE=low-resource
 COOZY__SERVER__PORT=8081
-COOZY__DATABASE__URL=postgres://coozy:change-me@localhost:5432/coozy
+COOZY__DATABASE__URL=postgres://coozy:change-me@localhost:5432/coozythecafe
 COOZY__REDIS__URL=redis://127.0.0.1:6379
 COOZY__AUTH__JWT_SECRET=replace-with-at-least-32-random-bytes
 ```
 
 (`config/default.toml` uses port `8080` when `COOZY_PROFILE` is unset and `COOZY__SERVER__PORT` is not overridden.)
+
+### Running locally with external PostgreSQL and Redis (e.g., Layerbase / managed cloud)
+
+If you want to run the API locally on your machine while connecting to an external/managed PostgreSQL and Redis (including TLS-enabled Redis with SNI):
+
+1. **Configure `.env`** with your external connection strings and a 32+ byte JWT secret (use `rediss://` for TLS Redis):
+
+   ```dotenv
+   COOZY_PROFILE=low-resource
+   COOZY__SERVER__HOST=0.0.0.0
+   COOZY__SERVER__PORT=8081
+   COOZY__SERVER__ENABLE_DOCS=true
+   COOZY__DATABASE__URL=postgresql://<user>:<password>@<external-pg-host>:5432/<db_name>
+   COOZY__REDIS__URL=rediss://:<password>@<external-redis-host>:6379
+   COOZY__AUTH__JWT_SECRET=<32-plus-byte-random-secret>
+   ```
+
+   *(TLS/SNI support for `rediss://` is enabled via `tokio-rustls-comp` and `tls-rustls-webpki-roots` in [`Cargo.toml`](./Cargo.toml). Optional initial admin credentials can be overridden with `COOZY__BOOTSTRAP__*` or disabled with `COOZY__BOOTSTRAP__ENABLED=false`.)*
+
+2. **Test external connectivity (optional):**
+
+   ```bash
+   set -a && source .env && set +a
+   psql "$COOZY__DATABASE__URL" -c "SELECT version(), current_database();"
+   REDIS_HOST="$(printf '%s' "$COOZY__REDIS__URL" | sed -E 's|^rediss?://([^@]+@)?([^:/]+).*|\2|')"
+   redis-cli -u "$COOZY__REDIS__URL" --tls --sni "$REDIS_HOST" PING
+   ```
+
+3. **Make sure the port (`8081`) is free** (if the Docker `api` container is currently running, stop it or use another port like `COOZY__SERVER__PORT=8082`):
+
+   ```bash
+   docker stop coozy_backend-api-1   # optional: only if Compose api container is running on 8081
+   ```
+
+4. **Run the server** (automatically applies migrations, seeds RBAC, provisions the initial admin if none exists, and starts HTTP + Swagger UI):
+
+   - **Release mode (recommended):**
+
+     ```bash
+     ./scripts/run-local.sh
+     ```
+
+   - **Development mode:**
+
+     ```bash
+     set -a && source .env && set +a
+     cargo run
+     ```
+
+5. **Verify & log in:** check `http://127.0.0.1:8081/readyz` (with `X-Transaction-ID`) or open <http://127.0.0.1:8081/swagger-ui> and sign in with `admin@coozy.local` / `CoozyAdmin#2026!` (or your overridden `COOZY__BOOTSTRAP__*` credentials).
 
 Generate a secure JWT secret:
 
@@ -132,24 +270,42 @@ Start the server (or use `./scripts/run-local.sh` to build and run the release b
 cargo run
 ```
 
-## One-time administrator bootstrap
+## Initial state and account setup
 
-No default administrator password is created. After PostgreSQL is available and before normal startup, create the first cafe owner account interactively:
+On startup, `coozy_backend` automatically runs all 14 embedded PostgreSQL migrations (`72` tables) and seeds the RBAC catalog (`8` roles: `superuser`, `admin`, `owner`, `manager`, `waiter`, `cashier`, `chef`, `staff`; and `27` permissions).
 
-```bash
-cargo run -- bootstrap-admin \
-  --cafe-name "Coozy Cafe" \
-  --first-name "Cafe" \
-  --last-name "Owner" \
-  --username "owner" \
-  --email "owner@example.com"
-```
+When `bootstrap.enabled = true` (default in [`config/default.toml`](./config/default.toml)), startup also idempotently provisions the first cafe (`Coozy Cafe`), default payment modes (`Cash`, `Card`, `UPI`), and default `owner` account (`admin@coozy.local` / `admin` / `CoozyAdmin#2026!`) **only if no `superuser`, `owner`, or `admin` exists yet**. Subsequent restarts skip this step so password changes via `POST /api/v1/auth/change-password` are preserved.
 
-The command prompts for and confirms the password (minimum 12 characters). It refuses to run when an owner, superuser, or admin account already exists.
+To disable automatic bootstrap (`COOZY__BOOTSTRAP__ENABLED=false`) or create additional workspaces/accounts:
+
+1. **Self-service signup over HTTP (`POST /api/v1/auth/signup`):** creates a new cafe, business profile, default payment modes (`Cash`, `Card`, `UPI`), and `owner` account, and immediately returns `access_token` (`900s` / 15-minute TTL) and `refresh_token` (7-day TTL).
+2. **One-time CLI administrator bootstrap (`bootstrap-admin`):** creates the first cafe, business profile, and `owner` account interactively (minimum 12-character password) and refuses to run once any `superuser`, `owner`, or `admin` account exists. Afterward, call `POST /api/v1/auth/login` to obtain tokens.
+
+   With Docker Compose:
+
+   ```bash
+   docker compose exec -it api /app/entrypoint.sh bootstrap-admin \
+     --cafe-name "Coozy Cafe" \
+     --first-name "Cafe" \
+     --last-name "Owner" \
+     --username "owner" \
+     --email "owner@example.com"
+   ```
+
+   Or with local Rust:
+
+   ```bash
+   cargo run -- bootstrap-admin \
+     --cafe-name "Coozy Cafe" \
+     --first-name "Cafe" \
+     --last-name "Owner" \
+     --username "owner" \
+     --email "owner@example.com"
+   ```
 
 ## Required request headers
 
-Every HTTP request (except `/swagger-ui` static assets when `enable_docs = true`) must include a UUIDv4 transaction ID:
+Every HTTP request (except `/swagger-ui`, `/swagger-ui/`, `/swagger-ui/openapi.json`, and Swagger UI assets when `enable_docs = true`) must include a UUIDv4 transaction ID (Swagger UI injects this header automatically on **Try it out** requests):
 
 ```http
 X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174000
@@ -226,66 +382,11 @@ The backend persists an in-app notification for each active cafe user with `orde
 
 Authenticated users with `notifications:read` can poll `GET /api/v1/notifications?unread_only=true&limit=50`, mark one notification read with `PATCH /api/v1/notifications/{notification_id}/read`, or mark their unread inbox read with `PATCH /api/v1/notifications/read-all`. The page size defaults to 50 and is capped at 100; use the returned `next_cursor` as the `cursor` query parameter to fetch older rows. Push delivery through FCM/APNs, email, or SMS is not configured; no provider credentials or delivery guarantees are assumed.
 
-## Authentication example
+## API testing, token generation, and Swagger UI
 
-The examples below assume port `8081` (the Compose, `.env.example`, and `low-resource` default; use `8080` when running with bare `config/default.toml`):
+The examples below assume port `8081` (the Docker Compose, `.env.example`, and `low-resource` default; use `8080` when running bare `config/default.toml`). Every HTTP request except `/swagger-ui`, `/swagger-ui/`, `/swagger-ui/openapi.json`, and Swagger UI assets (when `enable_docs = true`) requires a UUIDv4 `X-Transaction-ID` header; Swagger UI injects it automatically on **Try it out** requests.
 
-Login:
-
-```bash
-curl -X POST http://localhost:8081/api/v1/auth/login \
-  -H 'Content-Type: application/json' \
-  -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174000' \
-  -d '{
-    "username": "owner",
-    "password": "<password>",
-    "device_name": "development-cli"
-  }'
-```
-
-Refresh the access token:
-
-```bash
-curl -X POST http://localhost:8081/api/v1/auth/refresh \
-  -H 'Content-Type: application/json' \
-  -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174001' \
-  -d '{"refresh_token":"<refresh-token>"}'
-```
-
-Call a protected endpoint:
-
-```bash
-curl http://localhost:8081/api/v1/tables \
-  -H 'Authorization: Bearer <access-token>' \
-  -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174002'
-```
-
-## API documentation and health
-
-Set `COOZY__SERVER__ENABLE_DOCS=true` in `.env` and recreate the `api` container (`docker compose up -d api`) to serve Swagger UI and the live OpenAPI endpoint (`enable_docs` defaults to `false`). `/api/v1/openapi.json` and `/metrics` require `Authorization: Bearer <access-token>` plus `X-Transaction-ID`.
-
-When using Docker Compose, open <http://localhost:8081/swagger-ui>, paste the `access_token` from `POST /api/v1/auth/login` (without `Bearer `), and click **Load OpenAPI Spec**. If you have not created an admin account yet, run `bootstrap-admin` against the Compose PostgreSQL port (`5433`):
-
-```bash
-COOZY__DATABASE__URL="postgres://coozy:$(grep ^COOZY_POSTGRES_PASSWORD= .env | cut -d= -f2)@127.0.0.1:5433/coozy" \
-cargo run -- bootstrap-admin \
-  --cafe-name "Coozy Cafe" \
-  --first-name "Cafe" \
-  --last-name "Owner" \
-  --username "owner" \
-  --email "owner@example.com"
-```
-
-- Swagger UI: <http://localhost:8081/swagger-ui>
-- OpenAPI JSON (live, authenticated): <http://localhost:8081/api/v1/openapi.json>
-- OpenAPI 3.1.0 spec (static): [`docs/openapi.json`](./docs/openapi.json)
-- Postman Collection (v2.1): [`docs/coozy_backend.postman_collection.json`](./docs/coozy_backend.postman_collection.json)
-- Postman Environment: [`docs/coozy_backend.postman_environment.json`](./docs/coozy_backend.postman_environment.json)
-- Liveness: `http://localhost:8081/healthz`
-- Readiness: `http://localhost:8081/readyz`
-- Metrics (authenticated): `http://localhost:8081/metrics`
-
-Health and readiness requests still require `X-Transaction-ID`.
+### 1. Check health and readiness
 
 ```bash
 curl -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174003' \
@@ -294,6 +395,119 @@ curl -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174003' \
 curl -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174004' \
   http://localhost:8081/readyz
 ```
+
+- `/healthz`: process liveness (`200 OK`, exempt from Redis rate limiting).
+- `/readyz`: verifies PostgreSQL connectivity, expected schema version, and Redis `PING` (`503 SERVICE_UNAVAILABLE` if any dependency is down).
+
+### 2. Generate tokens (`signup` or `login`)
+
+**Option A — Create a workspace and get tokens in one call (`POST /api/v1/auth/signup`):**
+
+(`password` requires at least 12 characters; `username` requires at least 3 characters using ASCII letters, digits, `.`, `_`, or `-`.)
+
+```bash
+SIGNUP_JSON="$(curl -sS -X POST http://localhost:8081/api/v1/auth/signup \
+  -H 'Content-Type: application/json' \
+  -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174000' \
+  -d '{
+    "cafe_name": "Coozy Cafe",
+    "first_name": "Cafe",
+    "last_name": "Owner",
+    "username": "owner",
+    "email": "owner@example.com",
+    "password": "StrongLocalPassword123!",
+    "device_name": "local-swagger"
+  }')"
+
+export ACCESS_TOKEN="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["access_token"])' <<<"$SIGNUP_JSON")"
+export REFRESH_TOKEN="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["refresh_token"])' <<<"$SIGNUP_JSON")"
+export CAFE_HASH_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["cafe_hash_id"])' <<<"$SIGNUP_JSON")"
+echo "ACCESS_TOKEN ready (${#ACCESS_TOKEN} chars), CAFE_HASH_ID=$CAFE_HASH_ID"
+```
+
+**Option B — Log in with an existing account (`POST /api/v1/auth/login`, accepts `"username"` or `"email"`):**
+
+```bash
+LOGIN_JSON="$(curl -sS -X POST http://localhost:8081/api/v1/auth/login \
+  -H 'Content-Type: application/json' \
+  -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174001' \
+  -d '{
+    "email": "admin@coozy.local",
+    "password": "CoozyAdmin#2026!",
+    "device_name": "local-swagger"
+  }')"
+
+export ACCESS_TOKEN="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["access_token"])' <<<"$LOGIN_JSON")"
+export REFRESH_TOKEN="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["refresh_token"])' <<<"$LOGIN_JSON")"
+```
+
+(If the same `username` exists in multiple cafes, include `"cafe_hash_id": "<uuid>"`. If MFA is enabled on the account, include `"totp_code"` or `"recovery_code"`.)
+
+### 3. Open and use Swagger UI smoothly
+
+1. In local Docker Compose, Swagger UI is enabled by default (`COOZY__SERVER__ENABLE_DOCS=true`; to disable it, set `COOZY__SERVER__ENABLE_DOCS=false` in `.env` and run `docker compose up -d api`). When running natively with Cargo without `.env`, export `COOZY__SERVER__ENABLE_DOCS=true` first (`config/default.toml` keeps `enable_docs = false`).
+
+2. Open <http://localhost:8081/swagger-ui> in your browser.
+3. Swagger UI loads the OpenAPI 3.1.0 spec from `/swagger-ui/openapi.json` and automatically attaches a UUIDv4 `X-Transaction-ID` header on **Try it out → Execute** calls.
+4. Expand **`POST /api/v1/auth/signup`** (or `POST /api/v1/auth/login`) to generate an `access_token`, click **Authorize**, and paste the token into **`bearerAuth`** (without `Bearer `).
+5. For saved collection testing in **Postman**, import [`docs/coozy_backend.postman_collection.json`](./docs/coozy_backend.postman_collection.json) (collection variables already set `base_url = http://localhost:8081`, `admin_email`, and `admin_password`; optionally also import [`docs/coozy_backend.postman_environment.json`](./docs/coozy_backend.postman_environment.json) or [`docs/coozy_backend.postman_globals.json`](./docs/coozy_backend.postman_globals.json)). Start with **`01. Health Check (No Auth)`** → **`02. Auth → 1. Login (Run First)`** to automatically save `access_token` and `refresh_token`, then call any endpoint in folders **03–12**.
+
+### 4. Test protected endpoints, token rotation, and metrics
+
+Create and list a table:
+
+```bash
+curl -sS -X POST http://localhost:8081/api/v1/tables \
+  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174005' \
+  -d '{"table_no":"T1","table_label":"Window","nos_of_chairs":4}'
+
+curl -sS http://localhost:8081/api/v1/tables \
+  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+  -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174006'
+```
+
+Fetch the live OpenAPI spec and Prometheus metrics:
+
+```bash
+curl -sS http://localhost:8081/api/v1/openapi.json \
+  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+  -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174007' | head -c 400
+
+curl -sS http://localhost:8081/metrics \
+  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+  -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174008'
+```
+
+Rotate tokens (`POST /api/v1/auth/refresh` returns a new `access_token` + `refresh_token` and invalidates the previous refresh token—never reuse an old `refresh_token`, or the server revokes the session family and emits a `SECURITY_RED_ALERT`), inspect active sessions, or log out:
+
+```bash
+REFRESH_JSON="$(curl -sS -X POST http://localhost:8081/api/v1/auth/refresh \
+  -H 'Content-Type: application/json' \
+  -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174009' \
+  -d "{\"refresh_token\":\"${REFRESH_TOKEN}\"}")"
+
+export ACCESS_TOKEN="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["access_token"])' <<<"$REFRESH_JSON")"
+export REFRESH_TOKEN="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["refresh_token"])' <<<"$REFRESH_JSON")"
+
+curl -sS http://localhost:8081/api/v1/auth/sessions \
+  -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+  -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174010'
+```
+
+### Docs & observability URLs
+
+- Swagger UI: <http://localhost:8081/swagger-ui> (enabled by default in local Compose; set `COOZY__SERVER__ENABLE_DOCS=true` when using bare `config/default.toml`)
+- OpenAPI JSON (Swagger UI feed, docs-enabled): <http://localhost:8081/swagger-ui/openapi.json>
+- OpenAPI JSON (live, authenticated): <http://localhost:8081/api/v1/openapi.json> (when `enable_docs = true`)
+- OpenAPI 3.1.0 spec (static): [`docs/openapi.json`](./docs/openapi.json)
+- Postman Collection (v2.1): [`docs/coozy_backend.postman_collection.json`](./docs/coozy_backend.postman_collection.json)
+- Postman Environment: [`docs/coozy_backend.postman_environment.json`](./docs/coozy_backend.postman_environment.json)
+- Postman Globals: [`docs/coozy_backend.postman_globals.json`](./docs/coozy_backend.postman_globals.json)
+- Liveness: `http://localhost:8081/healthz`
+- Readiness: `http://localhost:8081/readyz`
+- Metrics (authenticated): `http://localhost:8081/metrics`
 
 ## Database migrations
 
@@ -339,16 +553,24 @@ Representative route groups:
 ## Project structure
 
 ```text
+assets/
+└── swagger-ui/
+    ├── swagger-initializer.js
+    ├── swagger-ui-bundle.js
+    ├── swagger-ui-standalone-preset.js
+    └── swagger-ui.css
 config/
 ├── default.toml
 └── low-resource.toml
 docs/
 ├── coozy_backend.postman_collection.json
 ├── coozy_backend.postman_environment.json
+├── coozy_backend.postman_globals.json
 ├── openapi.json
 └── operations.md
 scripts/
 ├── backup-postgres.sh
+├── docker-entrypoint.sh
 ├── run-local.sh
 └── setup-local.sh
 src/
