@@ -274,6 +274,7 @@ async fn login(
         peer_addr.ip(),
         headers.get_all("x-forwarded-for"),
         &state.trusted_proxy_ips,
+        state.trust_private_proxy_ips,
     );
     let login_key = login_rate_limit_key(client_ip, request.cafe_hash_id, &request.username);
     let decision = rate_limit::consume(

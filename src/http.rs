@@ -3,7 +3,10 @@ use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
-use std::{collections::HashSet, net::IpAddr};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, Ipv4Addr},
+};
 
 use axum::{
     Json, Router,
@@ -84,6 +87,7 @@ pub struct AppState {
     rate_limit: RateLimitConfig,
     search: SearchConfig,
     trusted_proxy_ips: Arc<HashSet<IpAddr>>,
+    trust_private_proxy_ips: bool,
     rate_limit_redis: Arc<OnceCell<ConnectionManager>>,
     cors_allowed_origins: Arc<Vec<String>>,
     enable_docs: bool,
@@ -120,6 +124,7 @@ impl AppState {
             rate_limit,
             search: SearchConfig::default(),
             trusted_proxy_ips: Arc::new(trusted_proxy_ips.into_iter().collect()),
+            trust_private_proxy_ips: false,
             rate_limit_redis: Arc::new(OnceCell::new()),
             cors_allowed_origins: Arc::new(vec![
                 "http://localhost".to_owned(),
@@ -162,6 +167,7 @@ impl AppState {
             rate_limit: config.rate_limit,
             search: config.search.clone(),
             trusted_proxy_ips: Arc::new(config.server.trusted_proxy_ips.iter().copied().collect()),
+            trust_private_proxy_ips: config.server.trust_private_proxy_ips,
             rate_limit_redis: Arc::new(OnceCell::new()),
             cors_allowed_origins: Arc::new(config.server.cors_allowed_origins.clone()),
             enable_docs: config.server.enable_docs,
@@ -298,6 +304,7 @@ fn mounted_routes(state: AppState) -> Router {
         .merge(websocket::routes(state.clone()))
         .merge(remaining::routes(state.clone()))
         .merge(protected_observability)
+        .route("/up", get(liveness))
         .route("/healthz", get(liveness))
         .route("/readyz", get(readiness));
     if state.enable_docs {
@@ -400,7 +407,7 @@ async fn enforce_rate_limit(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    if path == "/healthz" || request.method() == Method::OPTIONS {
+    if path == "/healthz" || path == "/up" || request.method() == Method::OPTIONS {
         return next.run(request).await;
     }
 
@@ -420,6 +427,7 @@ async fn enforce_rate_limit(
                 remote_addr.ip(),
                 request.headers().get_all("x-forwarded-for"),
                 &state.trusted_proxy_ips,
+                state.trust_private_proxy_ips,
             )
         })
         .map_or_else(|| "unattributed-client".to_owned(), |peer| peer.to_string());
@@ -501,12 +509,42 @@ async fn enforce_rate_limit(
     response
 }
 
+fn is_private_or_cgnat_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || is_cgnat
+}
+
+fn is_private_or_cgnat_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_or_cgnat_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_private_or_cgnat_ipv4(mapped);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
+fn is_trusted_proxy_ip(
+    ip: IpAddr,
+    trusted_proxy_ips: &HashSet<IpAddr>,
+    trust_private_proxy_ips: bool,
+) -> bool {
+    trusted_proxy_ips.contains(&ip) || (trust_private_proxy_ips && is_private_or_cgnat_ip(ip))
+}
+
 fn trusted_client_ip<'a>(
     remote_ip: IpAddr,
     forwarded_for: impl IntoIterator<Item = &'a HeaderValue>,
     trusted_proxy_ips: &HashSet<IpAddr>,
+    trust_private_proxy_ips: bool,
 ) -> IpAddr {
-    if !trusted_proxy_ips.contains(&remote_ip) {
+    if !is_trusted_proxy_ip(remote_ip, trusted_proxy_ips, trust_private_proxy_ips) {
         return remote_ip;
     }
 
@@ -529,7 +567,7 @@ fn trusted_client_ip<'a>(
     forwarded_ips
         .into_iter()
         .rev()
-        .find(|ip| !trusted_proxy_ips.contains(ip))
+        .find(|ip| !is_trusted_proxy_ip(*ip, trusted_proxy_ips, trust_private_proxy_ips))
         .unwrap_or(remote_ip)
 }
 
@@ -924,8 +962,11 @@ async fn request_context(
 
     let is_mcp_without_header =
         request.uri().path() == "/api/v1/mcp" && raw_transaction_header.is_none();
+    let is_platform_probe_without_header =
+        request.uri().path() == "/up" && raw_transaction_header.is_none();
     if transaction_id.is_none()
         && !is_mcp_without_header
+        && !is_platform_probe_without_header
         && !is_public_docs_asset(request.uri().path(), state.enable_docs)
     {
         let response = ApiError::validation(
@@ -1179,18 +1220,111 @@ mod tests {
         let forwarded = HeaderValue::from_static("198.51.100.7, 10.0.0.2");
 
         assert_eq!(
-            trusted_client_ip(proxy, [&forwarded], &trusted_proxies),
+            trusted_client_ip(proxy, [&forwarded], &trusted_proxies, false),
             client
         );
         assert_eq!(
-            trusted_client_ip(direct_peer, [&forwarded], &trusted_proxies),
+            trusted_client_ip(direct_peer, [&forwarded], &trusted_proxies, false),
             direct_peer
         );
         let first_hdr = HeaderValue::from_static("198.51.100.7");
         let second_hdr = HeaderValue::from_static("10.0.0.2");
         assert_eq!(
-            trusted_client_ip(proxy, [&first_hdr, &second_hdr], &trusted_proxies),
+            trusted_client_ip(proxy, [&first_hdr, &second_hdr], &trusted_proxies, false),
             client
+        );
+    }
+
+    #[test]
+    fn private_proxy_forwarding_resolves_cgnat_and_rfc1918_proxies_only_when_enabled() {
+        let cgnat_proxy: IpAddr = "100.64.0.10".parse().expect("static IP should parse");
+        let private_proxy: IpAddr = "10.0.0.1".parse().expect("static IP should parse");
+        let public_peer: IpAddr = "203.0.113.9".parse().expect("static IP should parse");
+        let client: IpAddr = "198.51.100.7".parse().expect("static IP should parse");
+        let empty_trusted = HashSet::new();
+
+        let simple_forwarded = HeaderValue::from_static("198.51.100.7");
+        assert_eq!(
+            trusted_client_ip(cgnat_proxy, [&simple_forwarded], &empty_trusted, false),
+            cgnat_proxy
+        );
+
+        let chained_forwarded = HeaderValue::from_static("203.0.113.9, 198.51.100.7, 10.0.0.5");
+        assert_eq!(
+            trusted_client_ip(cgnat_proxy, [&chained_forwarded], &empty_trusted, true),
+            client
+        );
+
+        assert_eq!(
+            trusted_client_ip(public_peer, [&simple_forwarded], &empty_trusted, true),
+            public_peer
+        );
+
+        assert_eq!(
+            trusted_client_ip(
+                private_proxy,
+                std::iter::empty::<&HeaderValue>(),
+                &empty_trusted,
+                true
+            ),
+            private_proxy
+        );
+        let malformed = HeaderValue::from_static("bad-ip");
+        assert_eq!(
+            trusted_client_ip(private_proxy, [&malformed], &empty_trusted, true),
+            private_proxy
+        );
+    }
+
+    #[tokio::test]
+    async fn up_probe_succeeds_without_transaction_id_or_redis() {
+        let response = test_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/up")
+                    .body(Body::empty())
+                    .expect("request should be well-formed"),
+            )
+            .await
+            .expect("router should handle /up without X-Transaction-ID");
+
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let response_transaction_id = response
+            .headers()
+            .get("x-transaction-id")
+            .and_then(|value| value.to_str().ok())
+            .expect("/up response should carry a correlation ID");
+        assert_eq!(
+            Uuid::parse_str(response_transaction_id)
+                .expect("generated transaction ID should be valid")
+                .get_version_num(),
+            4
+        );
+        let body = to_bytes(response.into_body(), 4096)
+            .await
+            .expect("/up response should be small");
+        let json: serde_json::Value =
+            serde_json::from_slice(&body).expect("/up response should be JSON");
+        assert_eq!(json["data"]["status"], "ok");
+
+        let explicit_id = Uuid::new_v4();
+        let echoed_response = test_router()
+            .oneshot(
+                Request::builder()
+                    .uri("/up")
+                    .header("x-transaction-id", explicit_id.to_string())
+                    .body(Body::empty())
+                    .expect("request should be well-formed"),
+            )
+            .await
+            .expect("router should handle /up with X-Transaction-ID");
+        assert_eq!(echoed_response.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            echoed_response
+                .headers()
+                .get("x-transaction-id")
+                .and_then(|value| value.to_str().ok()),
+            Some(explicit_id.to_string().as_str())
         );
     }
 
