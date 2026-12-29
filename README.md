@@ -178,6 +178,21 @@ The API is available at `http://localhost:8081`. Stop containers with `podman co
 
 On Linux, rootless Podman is supported for these unprivileged ports. The API resolves PostgreSQL and Redis by their Compose service names on the private Compose network. Do not expose the database or Redis ports publicly in production.
 
+## Hosting on Render (`dashboard.render.com`)
+
+This repository includes a Render Blueprint ([`render.yaml`](./render.yaml)) that provisions the Docker Web Service (`coozy-backend`), Render PostgreSQL (`coozy-postgres`), and private Render Key Value (`coozy-redis`) together:
+
+1. Push this repository (including `render.yaml`) to GitHub/GitLab.
+2. In [Render Dashboard](https://dashboard.render.com/), click **New → Blueprint**, select your repository, and click **Apply**.
+   - Render builds [`Dockerfile`](./Dockerfile), wires internal `COOZY__DATABASE__URL` and `COOZY__REDIS__URL`, generates `COOZY__AUTH__JWT_SECRET`, maps Render's `PORT` via [`scripts/docker-entrypoint.sh`](./scripts/docker-entrypoint.sh), enables `COOZY_PROFILE=low-resource` + `COOZY__SERVER__TRUST_PRIVATE_PROXY_IPS=true`, and verifies liveness on `GET /up`.
+3. Once deployed, create your first cafe and `Owner` account:
+   - **Recommended:** Open `https://<your-service>.onrender.com/swagger-ui` (or send a `POST /api/v1/auth/signup` request with `X-Transaction-ID`) to register your cafe and owner credentials.
+   - **Alternative (`[bootstrap]`):** In Render Dashboard → `coozy-backend` → **Environment**, set `COOZY__BOOTSTRAP__ENABLED=true` along with custom `COOZY__BOOTSTRAP__EMAIL`, `COOZY__BOOTSTRAP__USERNAME`, and `COOZY__BOOTSTRAP__PASSWORD` (`12–128` chars), then redeploy.
+4. **Optional / production hardening in Render Dashboard:**
+   - **CORS for browser / Flutter Web clients:** Set `COOZY__SERVER__CORS_ALLOWED_ORIGINS` to a comma-separated list of HTTPS origins (e.g. `https://app.example.com,https://admin.example.com`).
+   - **Disable public Swagger UI after testing:** Change `COOZY__SERVER__ENABLE_DOCS` to `false`.
+   - **Free-tier limits vs. production:** [`render.yaml`](./render.yaml) defaults to `free` plans so you can test immediately (note that Render free web services sleep after 15 minutes of inactivity, free Key Value is limited to 25 MB without persistence, and free PostgreSQL databases expire after 30 days). Update the `plan` values (`starter` for Web Service and Key Value; `basic-256mb` or higher for PostgreSQL) for always-on, persistent production.
+
 ## Local development
 
 Install Rust and start PostgreSQL and Redis. Either run `./scripts/setup-local.sh` to generate a local `.env` with random secrets (`COOZY_PROFILE=low-resource`, port `8081`), or copy the example environment file manually:
@@ -626,6 +641,7 @@ src/
     └── mod.rs
 tests/
 └── migrations.rs
+render.yaml
 ```
 
 ## Security notes

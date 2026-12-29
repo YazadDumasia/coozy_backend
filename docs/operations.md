@@ -10,9 +10,9 @@ On startup the service connects to PostgreSQL, acquires a PostgreSQL advisory lo
 
 ## Rate limiting and authorization
 
-Redis-backed atomic token buckets are shared by all API instances. Defaults are 600 requests/minute per source IP, 10 login attempts/minute per source IP, 300 requests/minute per authenticated user, and the per-key limit configured when an API key is created. Health/readiness probes and CORS preflights are exempt. Responses include `RateLimit-*` headers and a `Retry-After` header when throttled. Redis limiter failures fail closed with `503`; readiness also reports Redis as required.
+Redis-backed atomic token buckets are shared by all API instances. Defaults are 600 requests/minute per source IP, 10 login attempts/minute per source IP, 300 requests/minute per authenticated user, and the per-key limit configured when an API key is created. Health/readiness/platform probes (`/healthz`, `/up`) and CORS preflights are exempt. Responses include `RateLimit-*` headers and a `Retry-After` header when throttled. Redis limiter failures fail closed with `503`; readiness also reports Redis as required.
 
-The server uses the TCP peer address by default and ignores forwarding headers from untrusted peers. If deployed behind a proxy, set `server.trusted_proxy_ips` to the exact proxy IPs; only then will the middleware resolve `X-Forwarded-For` from the trusted chain. Keep this list restricted to proxies you operate.
+The server uses the TCP peer address by default and ignores forwarding headers from untrusted peers. If deployed behind known static proxies, set `server.trusted_proxy_ips` to the exact proxy IPs; when deployed behind managed cloud load balancers with dynamic private/CGNAT proxy IPs (such as Render), set `COOZY__SERVER__TRUST_PRIVATE_PROXY_IPS=true` so `X-Forwarded-For` is resolved right-to-left past trusted/private hops. Keep proxy trust disabled when the server accepts direct public TCP connections.
 
 Every protected operation must check a named permission, and the tenant ID comes from the authenticated identity rather than client input. The generic `staff` role has no `staff:manage` permission; migration 4 removes the historical grant for existing databases. Assign the minimum needed role and permission set.
 
@@ -52,9 +52,10 @@ The service currently uses one PostgreSQL database; it does not claim to impleme
 
 ## Health probes
 
-Every request, including health probes, must include a UUIDv4 `X-Transaction-ID`; the server echoes it in the response header and JSON envelope. Invalid or missing IDs are rejected with `422 VALIDATION_FAILED`.
+Every API request, including `/healthz` and `/readyz`, must include a UUIDv4 `X-Transaction-ID`; the server echoes it in the response header and JSON envelope. Invalid or missing IDs are rejected with `422 VALIDATION_FAILED`.
 
-- `GET /healthz` reports process liveness only. It remains healthy when a database or cache dependency is unavailable.
+- `GET /healthz` reports process liveness only (requires `X-Transaction-ID`). It remains healthy when a database or cache dependency is unavailable.
+- `GET /up` reports process liveness for managed hosting platform health checks (such as Render's `healthCheckPath`) that do not send custom `X-Transaction-ID` headers; if omitted, the server generates a UUIDv4 correlation ID.
 - `GET /readyz` checks PostgreSQL connectivity, the recorded schema version, and Redis availability. It returns `503 SERVICE_UNAVAILABLE` when a required dependency is not ready and does not expose internal diagnostics.
 
 ## Error contract
@@ -106,6 +107,8 @@ PostgreSQL and Redis data are persisted by Compose volumes. The application runs
 Podman uses the same Compose file and Dockerfile. Install Podman plus a Compose provider (`podman-compose` or `docker-compose`), then run the equivalent `podman compose up --build -d` commands from the README. Keep the PostgreSQL volume for persistence; remove it only when intentionally resetting the local database. Rootless Podman is supported, and the PostgreSQL/Redis ports should remain private outside local development.
 
 The app image uses a BuildKit-cached Rust build stage on Alpine, a minimal Alpine runtime, a fixed non-root UID, and a read-only root filesystem with only `/tmp` writable. Compose publishes the API on `127.0.0.1:8081` by default (`COOZY_API_PORT` mapped to container port `8080`, with `COOZY_PROFILE=low-resource`), along with loopback-only PostgreSQL and Redis. To test Flutter from another device, set `COOZY_API_BIND_ADDRESS` to the host/LAN address or `0.0.0.0`, then apply a host firewall rule so only trusted devices can reach the published API port.
+
+For Render (`dashboard.render.com`), [`render.yaml`](../render.yaml) reuses the same `Dockerfile` with `COOZY_PROFILE=low-resource`, `GET /up` as `healthCheckPath`, `COOZY__SERVER__TRUST_PRIVATE_PROXY_IPS=true`, and `COOZY__BOOTSTRAP__ENABLED=false`; [`scripts/docker-entrypoint.sh`](../scripts/docker-entrypoint.sh) automatically forwards Render's injected `PORT` to `COOZY__SERVER__PORT` when unset.
 
 ## One-time administrator bootstrap
 

@@ -1,0 +1,49 @@
+services:
+  - type: web
+    name: coozy-backend
+    runtime: docker
+    # Change plan to "starter" (or higher) for always-on compute without 15-minute idle spin-down.
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /up
+    envVars:
+      - key: COOZY_PROFILE
+        value: low-resource
+      - key: COOZY__SERVER__HOST
+        value: 0.0.0.0
+      - key: COOZY__SERVER__TRUST_PRIVATE_PROXY_IPS
+        value: "true"
+      # Set to "false" in Render Dashboard once API testing is complete.
+      - key: COOZY__SERVER__ENABLE_DOCS
+        value: "true"
+      # Disabled by default so hardcoded admin@coozy.local credentials are never created on a public URL.
+      # Create your first owner via POST /api/v1/auth/signup, or enable with custom COOZY__BOOTSTRAP__* vars.
+      - key: COOZY__BOOTSTRAP__ENABLED
+        value: "false"
+      - key: COOZY__AUTH__JWT_SECRET
+        generateValue: true
+      - key: COOZY__DATABASE__URL
+        fromDatabase:
+          name: coozy-postgres
+          property: connectionString
+      - key: COOZY__REDIS__URL
+        fromService:
+          type: keyvalue
+          name: coozy-redis
+          property: connectionString
+
+  - type: keyvalue
+    name: coozy-redis
+    # Free Key Value has 25 MB RAM and no persistence; upgrade to "starter" for persistent production.
+    plan: free
+    maxmemoryPolicy: allkeys-lru
+    # Empty allow-list restricts connections strictly to Render's private network.
+    ipAllowList: []
+
+databases:
+  - name: coozy-postgres
+    # Free Postgres expires 30 days after creation; upgrade to "basic-256mb" (or higher) for production.
+    plan: free
+    databaseName: coozythecafe
+    user: coozy

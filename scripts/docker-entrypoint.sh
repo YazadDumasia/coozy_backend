@@ -23,6 +23,10 @@ PG_DB="${COOZY_POSTGRES_DB:-coozythecafe}"
 [ -n "${COOZY__REDIS__URL:-}" ] || [ -z "$REDIS_PASS" ] || \
   export COOZY__REDIS__URL="redis://:${REDIS_PASS}@redis:6379"
 
+if [ -n "${PORT:-}" ] && [ -z "${COOZY__SERVER__PORT:-}" ]; then
+  export COOZY__SERVER__PORT="$PORT"
+fi
+
 if [ "${1:-}" = "/app/coozy_backend" ]; then
   shift
 fi
