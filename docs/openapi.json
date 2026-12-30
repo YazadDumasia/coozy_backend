@@ -31,6 +31,52 @@
     }
   ],
   "paths": {
+    "/api/v1/activity-logs": {
+      "get": {
+        "tags": [
+          "activity_logs"
+        ],
+        "summary": "List paginated tier-scoped user activity audit logs"
+      },
+      "post": {
+        "tags": [
+          "activity_logs"
+        ],
+        "summary": "Ingest single or chunked user activity audit logs"
+      },
+      "delete": {
+        "tags": [
+          "activity_logs"
+        ],
+        "summary": "Purge user activity audit logs (Owner or Superuser only)"
+      }
+    },
+    "/api/v1/activity-logs/purge": {
+      "post": {
+        "tags": [
+          "activity_logs"
+        ],
+        "summary": "Purge user activity audit logs by scope (Owner or Superuser only)"
+      }
+    },
+    "/api/v1/activity-logs/{hash_id}": {
+      "delete": {
+        "tags": [
+          "activity_logs"
+        ],
+        "summary": "Delete a single user activity log entry (Owner or Superuser only)",
+        "parameters": [
+          {
+            "name": "hash_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
     "/api/v1/admin/api-keys": {
       "get": {
         "tags": [
@@ -3241,6 +3287,14 @@
             }
           }
         ]
+      }
+    },
+    "/api/v1/sync/activity-logs/batch": {
+      "post": {
+        "tags": [
+          "sync"
+        ],
+        "summary": "Chunked activity log batch sync"
       }
     },
     "/api/v1/sync/batch-mutations": {

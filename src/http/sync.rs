@@ -118,6 +118,8 @@ struct ChunkBatchRequest {
     mutation_ids: Option<Vec<i64>>,
     orders: Option<Vec<Value>>,
     invoices: Option<Vec<Value>>,
+    #[serde(alias = "activityLogs", alias = "user_activity_logs")]
+    activity_logs: Option<Vec<Value>>,
 }
 
 #[derive(Debug)]
@@ -172,6 +174,7 @@ pub(super) fn normalize_entity_type(raw: &str) -> &str {
         "order_items" | "orderItems" => "order_items",
         "invoices" => "invoices",
         "invoice_items" | "invoiceItems" => "invoice_items",
+        "user_activity_logs" | "userActivityLogs" | "activity_logs" => "user_activity_logs",
         other => other,
     }
 }
@@ -1610,6 +1613,52 @@ async fn apply_generic_mutation_inner(
             )
             .await?;
         }
+        ("user_activity_logs", "CREATE") | ("user_activity_logs", "UPDATE") => {
+            require_sync_permission(auth, "sync:write", meta)?;
+            super::activity_logs::upsert_sync_activity_log_tx(
+                &mut transaction,
+                auth.cafe_id,
+                record_hash_id,
+                &payload,
+                meta,
+            )
+            .await?;
+        }
+        ("user_activity_logs", "DELETE") => {
+            require_sync_permission(auth, "sync:write", meta)?;
+            super::activity_logs::require_owner_or_superuser(auth, meta)?;
+            let hash_id = record_hash_id.ok_or_else(|| {
+                ApiError::validation(meta, "recordHashId is required.", "recordHashId")
+            })?;
+            let deleted = sqlx::query_scalar::<_, Uuid>(
+                "DELETE FROM user_activity_logs WHERE cafe_id = $1 AND hash_id = $2 RETURNING hash_id",
+            )
+            .bind(auth.cafe_id)
+            .bind(hash_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+            if let Some(deleted_hash) = deleted {
+                record_tombstone_tx(
+                    &mut transaction,
+                    auth.cafe_id,
+                    "user_activity_logs",
+                    deleted_hash,
+                    meta,
+                )
+                .await?;
+                insert_audit_event(
+                    &mut transaction,
+                    auth.cafe_id,
+                    Some(auth.user_id),
+                    "user_activity_log.deleted",
+                    "user_activity_log",
+                    Some(deleted_hash),
+                    meta,
+                )
+                .await?;
+            }
+        }
         _ => {
             return Err(ApiError::conflict(meta));
         }
@@ -1798,6 +1847,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/api/v1/sync/batch-mutations", post(batch_mutations))
         .route("/api/v1/sync/orders/batch", post(batch_orders))
         .route("/api/v1/sync/invoices/batch", post(batch_invoices))
+        .route(
+            "/api/v1/sync/activity-logs/batch",
+            post(batch_activity_logs),
+        )
         .route("/api/v1/sync/pull", get(pull))
         .route("/api/v1/sync/push", post(push))
         .route("/api/v1/sync/conflicts", get(list_conflicts))
@@ -2134,6 +2187,33 @@ async fn snapshot(
     )
     .await?;
     any_truncated |= t;
+    let user_activity_logs = match super::activity_logs::caller_visibility(&auth, meta) {
+        Ok(super::activity_logs::ViewerVisibility::All) => {
+            let (rows, trunc) = json_array(
+                &state.pool,
+                auth.cafe_id,
+                row_limit,
+                meta,
+                "SELECT id, hash_id, actor_user_id, actor_user_hash_id, actor_username, actor_display_name, actor_role_name, actor_tier, target_user_id, target_user_hash_id, target_username, target_tier, operation_type, module, entity_type, entity_id, title, summary, before_after, day_key, created_at_ms, created_at, updated_at FROM user_activity_logs WHERE cafe_id = $1 ORDER BY created_at_ms DESC, id DESC",
+            )
+            .await?;
+            any_truncated |= trunc;
+            rows
+        }
+        Ok(super::activity_logs::ViewerVisibility::BelowOwner) => {
+            let (rows, trunc) = json_array(
+                &state.pool,
+                auth.cafe_id,
+                row_limit,
+                meta,
+                "SELECT id, hash_id, actor_user_id, actor_user_hash_id, actor_username, actor_display_name, actor_role_name, actor_tier, target_user_id, target_user_hash_id, target_username, target_tier, operation_type, module, entity_type, entity_id, title, summary, before_after, day_key, created_at_ms, created_at, updated_at FROM user_activity_logs WHERE cafe_id = $1 AND actor_tier > 1 AND (target_tier IS NULL OR target_tier > 1) ORDER BY created_at_ms DESC, id DESC",
+            )
+            .await?;
+            any_truncated |= trunc;
+            rows
+        }
+        Err(_) => Value::Array(Vec::new()),
+    };
     let now = chrono::Utc::now();
     let array_len = |value: &Value| value.as_array().map_or(0, Vec::len);
     let counts = serde_json::json!({
@@ -2187,6 +2267,7 @@ async fn snapshot(
         ("customer_loyalty", customer_loyalty),
         ("business_profiles", business_profiles),
         ("app_settings", app_settings),
+        ("user_activity_logs", user_activity_logs),
         ("counts", counts),
         ("server_time", serde_json::json!(now)),
     ] {
@@ -2394,6 +2475,72 @@ async fn batch_invoices(
     batch_chunk(state, meta, auth, request, "invoices").await
 }
 
+async fn batch_activity_logs(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<ChunkBatchRequest>,
+) -> Result<Response, ApiError> {
+    batch_chunk(state, meta, auth, request, "user_activity_logs").await
+}
+
+async fn apply_offline_activity_log(
+    state: AppState,
+    meta: RequestMeta,
+    auth: AuthContext,
+    operation: &str,
+    record_hash_id: Option<Uuid>,
+    mut payload: Value,
+) -> Result<Option<Uuid>, ApiError> {
+    if let Some(object) = payload.as_object_mut() {
+        object.remove("syncOperation");
+    }
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let affected = match operation {
+        "CREATE" | "UPDATE" => super::activity_logs::upsert_sync_activity_log_tx(
+            &mut transaction,
+            auth.cafe_id,
+            record_hash_id,
+            &payload,
+            meta,
+        )
+        .await?,
+        "DELETE" => {
+            let target_hash_id = record_hash_id.ok_or_else(|| {
+                ApiError::validation(
+                    meta,
+                    "hashId is required when deleting a user_activity_logs record.",
+                    "hashId",
+                )
+            })?;
+            super::activity_logs::delete_sync_activity_log_tx(
+                &mut transaction,
+                auth.cafe_id,
+                &auth,
+                target_hash_id,
+                meta,
+            )
+            .await?
+        }
+        _ => {
+            return Err(ApiError::validation(
+                meta,
+                "operation must be CREATE, UPDATE, or DELETE for user_activity_logs.",
+                "operation",
+            ));
+        }
+    };
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(Some(affected))
+}
+
 async fn batch_chunk(
     state: AppState,
     meta: RequestMeta,
@@ -2403,9 +2550,15 @@ async fn batch_chunk(
 ) -> Result<Response, ApiError> {
     require_sync_permission(&auth, "sync:write", meta)?;
     validate_batch_identity(&request.device_id, &request.batch_session_id, meta)?;
-    let records = match (batch_type, request.orders, request.invoices) {
-        ("orders", Some(records), None) => records,
-        ("invoices", None, Some(records)) => records,
+    let records = match (
+        batch_type,
+        request.orders,
+        request.invoices,
+        request.activity_logs,
+    ) {
+        ("orders", Some(records), None, None) => records,
+        ("invoices", None, Some(records), None) => records,
+        ("user_activity_logs", None, None, Some(records)) => records,
         _ => {
             return Err(ApiError::validation(
                 meta,
@@ -2439,6 +2592,7 @@ async fn batch_chunk(
         .map(|(index, payload)| {
             let record_hash_id = payload
                 .get("hashId")
+                .or_else(|| payload.get("hash_id"))
                 .and_then(Value::as_str)
                 .map(str::parse::<Uuid>)
                 .transpose()
@@ -2507,40 +2661,54 @@ async fn batch_chunk(
                 .copied();
             let record_hash_id = payload
                 .get("hashId")
+                .or_else(|| payload.get("hash_id"))
                 .and_then(Value::as_str)
                 .and_then(|value| value.parse::<Uuid>().ok());
             let operation = payload
                 .get("syncOperation")
                 .and_then(Value::as_str)
                 .unwrap_or("CREATE");
-            let result = if batch_type == "orders" {
-                let mut order_payload = payload.clone();
-                if let Some(object) = order_payload.as_object_mut() {
-                    object.remove("syncOperation");
+            let result = match batch_type {
+                "orders" => {
+                    let mut order_payload = payload.clone();
+                    if let Some(object) = order_payload.as_object_mut() {
+                        object.remove("syncOperation");
+                    }
+                    super::orders::apply_offline_order(
+                        state.clone(),
+                        meta,
+                        auth.clone(),
+                        operation,
+                        order_payload,
+                    )
+                    .await
+                    .map(Some)
                 }
-                super::orders::apply_offline_order(
+                "invoices" => {
+                    let mut invoice_payload = payload.clone();
+                    if let Some(object) = invoice_payload.as_object_mut() {
+                        object.remove("syncOperation");
+                    }
+                    super::financial::apply_offline_invoice(
+                        state.clone(),
+                        meta,
+                        auth.clone(),
+                        operation,
+                        invoice_payload,
+                    )
+                    .await
+                    .map(Some)
+                }
+                "user_activity_logs" => apply_offline_activity_log(
                     state.clone(),
                     meta,
                     auth.clone(),
                     operation,
-                    order_payload,
+                    record_hash_id,
+                    payload.clone(),
                 )
-                .await
-                .map(Some)
-            } else {
-                let mut invoice_payload = payload.clone();
-                if let Some(object) = invoice_payload.as_object_mut() {
-                    object.remove("syncOperation");
-                }
-                super::financial::apply_offline_invoice(
-                    state.clone(),
-                    meta,
-                    auth.clone(),
-                    operation,
-                    invoice_payload,
-                )
-                .await
-                .map(Some)
+                .await,
+                _ => unreachable!("unexpected batch_type"),
             };
             match result {
                 Ok(hash_id) => {
@@ -2614,11 +2782,13 @@ async fn batch_chunk(
         "processedMutationIds": processed_mutation_ids,
         "failures": failures,
     });
-    response_data[if batch_type == "orders" {
-        "processedOrderHashIds"
-    } else {
-        "processedInvoiceHashIds"
-    }] = serde_json::to_value(processed_record_hash_ids)
+    let processed_key = match batch_type {
+        "orders" => "processedOrderHashIds",
+        "invoices" => "processedInvoiceHashIds",
+        "user_activity_logs" => "processedActivityLogHashIds",
+        _ => "processedHashIds",
+    };
+    response_data[processed_key] = serde_json::to_value(processed_record_hash_ids)
         .map_err(|error| ApiError::internal(meta, error))?;
     Ok(success(
         meta,
@@ -3153,6 +3323,7 @@ pub(super) fn has_pull_permission(auth: &AuthContext, required: &str) -> bool {
 struct PullChangeRow {
     id: i64,
     entity_type: &'static str,
+    cursor_key: &'static str,
     record_hash_id: Option<Uuid>,
     payload: Value,
     sync_ts: DateTime<Utc>,
@@ -3296,6 +3467,77 @@ async fn pull(
                     .try_get("id")
                     .map_err(|error| ApiError::internal(meta, error))?,
                 entity_type: spec.entity_type,
+                cursor_key: spec.entity_type,
+                record_hash_id: row
+                    .try_get("record_hash_id")
+                    .map_err(|error| ApiError::internal(meta, error))?,
+                sync_ts: row
+                    .try_get("_sync_ts")
+                    .map_err(|error| ApiError::internal(meta, error))?,
+                payload: transform_snapshot_row(
+                    row.try_get("row_json")
+                        .map_err(|error| ApiError::internal(meta, error))?,
+                ),
+            });
+        }
+    }
+
+    let wants_activity_logs = requested.is_empty()
+        || requested.iter().any(|r| r == "user_activity_logs");
+    if wants_activity_logs
+        && let Ok(visibility) = super::activity_logs::caller_visibility(&auth, meta)
+    {
+        let include_owner_tier = visibility == super::activity_logs::ViewerVisibility::All;
+        let cursor_key: &'static str = if include_owner_tier {
+            "user_activity_logs"
+        } else {
+            "user_activity_logs_below_owner"
+        };
+        let (since_ts, since_id) = if let Some(explicit) = query.cursor {
+            (explicit, query.cursor_id.unwrap_or(0))
+        } else if let Some(&(ts, id)) = saved_cursors.get(cursor_key) {
+            (ts, id)
+        } else {
+            (epoch, 0)
+        };
+        min_since_for_tombstones = Some(match min_since_for_tombstones {
+            Some(prev) => prev.min(since_ts),
+            None => since_ts,
+        });
+        let rows = sqlx::query(
+            r#"
+            SELECT id, hash_id AS record_hash_id, updated_at AS _sync_ts,
+                   row_to_json(t)::jsonb AS row_json
+            FROM (
+                SELECT id, hash_id, actor_user_id, actor_user_hash_id, actor_username,
+                       actor_display_name, actor_role_name, actor_tier,
+                       target_user_id, target_user_hash_id, target_username, target_tier,
+                       operation_type, module, entity_type, entity_id,
+                       title, summary, before_after, day_key, created_at_ms, created_at, updated_at
+                FROM user_activity_logs
+                WHERE cafe_id = $1
+                  AND ($2::bool OR (actor_tier > 1 AND (target_tier IS NULL OR target_tier > 1)))
+                  AND (updated_at > $3 OR (updated_at = $3 AND id > $4))
+                ORDER BY updated_at ASC, id ASC
+                LIMIT $5
+            ) t
+            "#,
+        )
+        .bind(auth.cafe_id)
+        .bind(include_owner_tier)
+        .bind(since_ts)
+        .bind(since_id)
+        .bind(per_table_fetch)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+        for row in rows {
+            all_changes.push(PullChangeRow {
+                id: row
+                    .try_get("id")
+                    .map_err(|error| ApiError::internal(meta, error))?,
+                entity_type: "user_activity_logs",
+                cursor_key,
                 record_hash_id: row
                     .try_get("record_hash_id")
                     .map_err(|error| ApiError::internal(meta, error))?,
@@ -3370,7 +3612,7 @@ async fn pull(
         std::collections::BTreeMap::new();
     for item in &all_changes {
         per_entity_max
-            .entry(item.entity_type)
+            .entry(item.cursor_key)
             .and_modify(|entry| {
                 if (item.sync_ts, item.id) > *entry {
                     *entry = (item.sync_ts, item.id);
@@ -3794,6 +4036,32 @@ mod tests {
         assert_eq!(request.chunk_index, 1);
         assert_eq!(request.total_chunks, 1);
         assert_eq!(request.orders.expect("orders should be present").len(), 1);
+    }
+
+    #[test]
+    fn deserializes_flutter_activity_logs_chunk_contract() {
+        let request: ChunkBatchRequest = serde_json::from_value(serde_json::json!({
+            "cafeId": "coozy_cafe_main",
+            "deviceId": "pos_terminal_01",
+            "batchSessionId": "act_sync_456",
+            "chunkIndex": 1,
+            "totalChunks": 2,
+            "batchSize": 20,
+            "isLastBatch": false,
+            "activityLogs": [{"hashId": "b9ac86ed-28ee-4a0b-bca3-641f0a8f48f0"}]
+        }))
+        .expect("Flutter activity log chunk JSON should deserialize");
+
+        assert_eq!(request.batch_session_id, "act_sync_456");
+        assert_eq!(request.chunk_index, 1);
+        assert_eq!(request.total_chunks, 2);
+        assert_eq!(
+            request
+                .activity_logs
+                .expect("activity_logs should be present")
+                .len(),
+            1
+        );
     }
 }
 

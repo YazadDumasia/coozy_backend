@@ -55,7 +55,7 @@ docker compose up -d --build
 What `docker compose up -d --build` does automatically:
 1. A lightweight `secrets` init container (`alpine:3.23`) generates persistent random credentials (`postgres_password`, `redis_password`, `jwt_secret`) inside the `coozy_secrets` Docker volume if you have not created a `.env` file.
 2. `postgres` (`postgres:19-alpine`, database `coozythecafe`) and `redis` (`redis:7.2.17-alpine`) start and pass healthchecks.
-3. The `api` container starts, connects to PostgreSQL and Redis, automatically applies all **14 embedded migrations** (`72` tables), seeds the RBAC catalog (**8 roles** and **27 permissions**), provisions the default cafe and administrator account from [`config/default.toml`](./config/default.toml) (`[bootstrap]`) if no admin exists yet, and enables Swagger UI (`COOZY__SERVER__ENABLE_DOCS=true` by default in [`docker-compose.yml`](./docker-compose.yml)).
+3. The `api` container starts, connects to PostgreSQL and Redis, automatically applies all **15 embedded migrations** (`73` tables), seeds the RBAC catalog (**8 roles** and **27 permissions**), provisions the default cafe and administrator account from [`config/default.toml`](./config/default.toml) (`[bootstrap]`) if no admin exists yet, and enables Swagger UI (`COOZY__SERVER__ENABLE_DOCS=true` by default in [`docker-compose.yml`](./docker-compose.yml)).
 
 Wait ~10–15 seconds, then verify every service is `(healthy)`:
 
@@ -366,7 +366,7 @@ The Flutter `UserRole` enum currently does not include `chef`, although the back
 The synchronization upload routes accept the Flutter app's camelCase JSON fields. Chunk uploads include a `mutationIds` array aligned by index with the records; the server returns per-mutation acknowledgements and records each result in `sync_queue`.
 
 - `POST /api/v1/sync/batch-mutations`: `cafeId`, `deviceId`, `batchId`, `clientTimestamp`, and `mutations`
-- `POST /api/v1/sync/orders/batch` and `/api/v1/sync/invoices/batch`: `cafeId`, `deviceId`, `batchSessionId`, chunk metadata, and the matching `orders` or `invoices` array
+- `POST /api/v1/sync/orders/batch`, `/api/v1/sync/invoices/batch`, and `/api/v1/sync/activity-logs/batch`: `cafeId`, `deviceId`, `batchSessionId`, chunk metadata (`chunkIndex`, `totalChunks`, `batchSize`, `isLastBatch`, `mutationIds`), and the matching `orders`, `invoices`, or `activityLogs` array (chunks of up to 20 records)
 
 The tenant is taken from the authenticated user's token; the client-supplied `cafeId` is not used for authorization. These routes require `sync:write`; snapshot and pull require `sync:read`. The initial seeder grants these permissions to administrators, owners, and managers. The Flutter app persists a per-install device UUID rather than sharing a hardcoded device identity.
 
@@ -374,7 +374,15 @@ Order `CREATE` mutations carry a complete aggregate with stable public UUID refe
 
 `GET /api/v1/sync/snapshot` returns camelCase JSON arrays across 32 tenant tables (`table_info`, `categories`, `subcategories`, `menu_items`, `menu_item_variations`, `customers`, `inventory`, `orders`, `order_items`, `invoices`, `invoice_items`, `payment_methods`, `payment_modes`, `waitlist`, `reservations`, `employees`, `attendance`, `leaves`, `expenditure_categories`, `expenditures`, `recipes`, `menu_recipes`, `combos`, `combo_items`, `taxes`, `discounts`, `extra_charges`, `stock_thresholds`, `stock_alerts`, `customer_loyalty`, `business_profiles`, and `app_settings`) bounded per table by `server.sync_snapshot_row_limit`, alongside `truncated` and `counts`.
 
-Incremental `GET /api/v1/sync/pull` queries changed database rows (both REST mutations and sync writes) using composite `(updated_at, id)` watermarks persisted per device/entity in `sync_cursors`, plus `sync_tombstones` and `has_more` pagination. Generic offline mutations (`categories`, `subcategories`, `menu_items`, `menu_item_variations`, `table_info`, `customers`, `inventory`, `waitlist`, `reservations`, `combos`, `taxes`, `discounts`, `extra_charges`, `payment_modes`, `app_settings`, `employees`, `expenditures`, `orders`, `invoices`) validate optimistic timestamps, record stale updates into `sync_conflicts` (`GET /api/v1/sync/conflicts` and `POST /api/v1/sync/conflicts/{conflict_id}/resolve`), and invalidate Redis read caches automatically. `POST /api/v1/sync/push` queues offline batches into `sync_queue` for draining by the background sync worker.
+Incremental `GET /api/v1/sync/pull` queries changed database rows (both REST mutations and sync writes) using composite `(updated_at, id)` watermarks persisted per device/entity in `sync_cursors` (with separate `user_activity_logs` and `user_activity_logs_below_owner` cursor isolation so Manager syncs never skip Owner-tier events for subsequent Owner syncs on shared devices), plus `sync_tombstones` and `has_more` pagination. Generic offline mutations (`categories`, `subcategories`, `menu_items`, `menu_item_variations`, `table_info`, `customers`, `inventory`, `waitlist`, `reservations`, `combos`, `taxes`, `discounts`, `extra_charges`, `payment_modes`, `app_settings`, `employees`, `expenditures`, `orders`, `invoices`, `user_activity_logs`) validate optimistic timestamps, record stale updates into `sync_conflicts` (`GET /api/v1/sync/conflicts` and `POST /api/v1/sync/conflicts/{conflict_id}/resolve`), and invalidate Redis read caches automatically. `POST /api/v1/sync/push` queues offline batches into `sync_queue` for draining by the background sync worker.
+
+## User Activity Audit Logs
+
+`v015_user_activity_logs` adds the indexed `user_activity_logs` table (mirroring non-sync `audit_events` transactions automatically via `mirror_audit_event_tx` while redacting sensitive `before -> after` fields) and exposes tier-scoped endpoints under `/api/v1/activity-logs`:
+
+- `GET /api/v1/activity-logs`: Filter by `user_hash_id`, `username`, `direction` (`all`, `by_user`, `on_user`), `from_date`, `to_date` (`YYYY-MM-DD`), `op_type`, `module`, `q`, `limit` (`1..=200`), and `offset`, returning `items`, `has_more`, `summary` KPI totals, `can_delete`, and `include_owner_tier`. Tier 1 (`owner`, `superuser`, `admin`) inspects all tiers; Tier 2 (`manager`, custom management roles) inspects strictly below-owner operations (`actor_tier > 1 AND (target_tier IS NULL OR target_tier > 1)`); Tier 3 returns HTTP `403`.
+- `POST /api/v1/activity-logs`: Ingest single or chunked batches (`batch_session_id`, `chunk_index`, `total_chunks`, up to 200 items) idempotently by `hash_id`.
+- `DELETE /api/v1/activity-logs/{hash_id}` and `POST|DELETE /api/v1/activity-logs/purge`: Strictly restricted to **`owner` or `superuser`** roles (never `admin`, `manager`, or API keys), recording `sync_tombstones` so deletions propagate across devices on incremental `/api/v1/sync/pull`.
 
 ## Notifications
 
@@ -537,7 +545,7 @@ Representative route groups:
 | Area | Routes |
 |---|---|
 | Authentication & MFA | `/api/v1/auth/{login,refresh,signup,forgot-password,reset-password,register,change-password,logout,sessions}`, `/api/v1/auth/mfa/*` |
-| Users, RBAC & Audit Logs | `/api/v1/admin/users/*`, `/api/v1/admin/roles/*`, `/api/v1/admin/permissions`, `/api/v1/admin/audit-events`, `/api/v1/admin/failure-logs` |
+| Users, RBAC & Audit Logs | `/api/v1/admin/users/*`, `/api/v1/admin/roles/*`, `/api/v1/admin/permissions`, `/api/v1/admin/audit-events`, `/api/v1/admin/failure-logs`, `/api/v1/activity-logs*` |
 | API Keys, Webhooks & Integrations | `/api/v1/admin/api-keys/*`, `/api/v1/admin/webhooks/*`, `/api/v1/integrations/{ping,menu,orders,inventory}` |
 | Tables & Waitlist | `/api/v1/tables/*`, `/api/v1/waitlist/*` |
 | Menu, Extras & Combos | `/api/v1/menu/*`, `/api/v1/combos/*`, `/api/v1/sold-out-board/*` |
@@ -547,7 +555,7 @@ Representative route groups:
 | Inventory & Purchases | `/api/v1/inventory/*`, `/api/v1/purchases/*` (incl. `/bills`) |
 | Staff Operations & Recipes | `/api/v1/staff/*`, `/api/v1/attendance/*`, `/api/v1/expenditures/*`, `/api/v1/recipes/*` |
 | Reports & Drill-Downs | `/api/v1/reports/{report_name}` (21 dimensions + `demand-insights`), `/api/v1/reports/drill-down/{drill_down_name}` (9 bounded ledgers) |
-| Search & Sync | `/api/v1/search/suggestions`, `/api/v1/sync/{snapshot,pull,push,batch-mutations,orders/batch,invoices/batch,conflicts}` |
+| Search & Sync | `/api/v1/search/suggestions`, `/api/v1/sync/{snapshot,pull,push,batch-mutations,orders/batch,invoices/batch,activity-logs/batch,conflicts}` |
 | POS Configuration & Settings | `/api/v1/settings/{profile,business-profile,app,taxes,discounts,extra-charges,payment-modes,payment-methods}` |
 
 ## Project structure
@@ -580,12 +588,13 @@ src/
 │   ├── migrations/
 │   │   ├── mod.rs
 │   │   ├── runner.rs
-│   │   └── v001_initial_schema.rs .. v014_platform_completeness.rs
+│   │   └── v001_initial_schema.rs .. v015_user_activity_logs.rs
 │   ├── mod.rs
 │   ├── pool.rs
 │   └── seeders.rs
 ├── error.rs
 ├── http/
+│   ├── activity_logs.rs
 │   ├── admin_users/
 │   │   └── rbac.rs
 │   ├── admin_users.rs
@@ -637,7 +646,7 @@ tests/
 - Prefer `POST /api/v1/ws/kitchen/ticket` + `?ticket=<ticket>` for the KDS WebSocket; `?token=<JWT>` remains only as a deprecated compatibility fallback.
 - HTTP requests enforce a `512`-permit concurrency cap and `30s` timeout, plus stricter rate limits on `/api/v1/auth/{login,refresh,register,signup,forgot-password,reset-password}` and heavy `/api/v1/{reports,sync}/*` endpoints.
 - Refresh-token reuse, blacklisted session attempts, and rate-limit spikes trigger Redis-deduplicated `SECURITY_RED_ALERT` logs, `audit_events`, and `security_red_alert` inbox notifications for active `Owner`/`Admin`/`SuperUser` accounts.
-- PostgreSQL remains the source of truth for authentication sessions and financial records (v11: analytics/sync indexes; v12: `daily_invoice_summaries` triggers & cursor index; v13: `pg_trgm` + `btree_gin` search indexes; v14: `pos_shifts`, `cash_drawer_movements`, `webhooks`, `webhook_deliveries`, `user_mfa`, `password_reset_tokens`, soft-delete partial indexes, and `sync_cursors.last_synced_id`).
+- PostgreSQL remains the source of truth for authentication sessions and financial records (v11: analytics/sync indexes; v12: `daily_invoice_summaries` triggers & cursor index; v13: `pg_trgm` + `btree_gin` search indexes; v14: `pos_shifts`, `cash_drawer_movements`, `webhooks`, `webhook_deliveries`, `user_mfa`, `password_reset_tokens`, soft-delete partial indexes, and `sync_cursors.last_synced_id`; v15: `user_activity_logs` composite tier/actor/target/day-key/operation/module audit indexes).
 
 ## Testing
 

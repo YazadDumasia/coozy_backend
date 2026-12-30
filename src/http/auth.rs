@@ -1738,11 +1738,14 @@ pub(super) async fn insert_audit_event_with_metadata(
     .bind(event.event_type)
     .bind(event.resource_type)
     .bind(event.resource_id)
-    .bind(event.metadata)
+    .bind(&event.metadata)
     .bind(meta.transaction_id)
     .execute(&mut **transaction)
     .await
     .map_err(|error| ApiError::internal(meta, error))?;
+
+    super::activity_logs::mirror_audit_event_tx(transaction, &event, meta).await?;
+
     Ok(())
 }
 

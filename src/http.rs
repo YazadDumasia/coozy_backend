@@ -32,6 +32,7 @@ use crate::{
     security::{PasswordService, TokenService},
 };
 
+mod activity_logs;
 mod admin_users;
 mod api_keys;
 mod auth;
@@ -275,6 +276,7 @@ fn mounted_routes(state: AppState) -> Router {
     );
     let mut app = Router::new()
         .merge(auth::routes(state.clone()))
+        .merge(activity_logs::routes(state.clone()))
         .merge(admin_users::routes(state.clone()))
         .merge(api_keys::routes(state.clone()))
         .merge(tables::routes(state.clone()))

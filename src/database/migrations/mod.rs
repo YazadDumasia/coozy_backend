@@ -13,6 +13,7 @@ mod v011_analytics_and_sync_indexes;
 mod v012_daily_invoice_summaries;
 mod v013_smart_search_indexes;
 mod v014_platform_completeness;
+mod v015_user_activity_logs;
 
 pub(crate) use runner::Migration;
 pub use runner::{CURRENT_SCHEMA_VERSION, run_migrations};
@@ -30,6 +31,7 @@ pub(crate) use v011_analytics_and_sync_indexes::MIGRATION as ANALYTICS_AND_SYNC_
 pub(crate) use v012_daily_invoice_summaries::MIGRATION as DAILY_INVOICE_SUMMARIES_MIGRATION;
 pub(crate) use v013_smart_search_indexes::MIGRATION as SMART_SEARCH_INDEXES_MIGRATION;
 pub(crate) use v014_platform_completeness::MIGRATION as PLATFORM_COMPLETENESS_MIGRATION;
+pub(crate) use v015_user_activity_logs::MIGRATION as USER_ACTIVITY_LOGS_MIGRATION;
 
 pub(crate) const MIGRATIONS: &[Migration] = &[
     MIGRATION,
@@ -46,6 +48,7 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     DAILY_INVOICE_SUMMARIES_MIGRATION,
     SMART_SEARCH_INDEXES_MIGRATION,
     PLATFORM_COMPLETENESS_MIGRATION,
+    USER_ACTIVITY_LOGS_MIGRATION,
 ];
 
 #[cfg(test)]

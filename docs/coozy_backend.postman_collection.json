@@ -171,6 +171,42 @@
         { "name": "List Roles", "request": { "method": "GET", "url": "{{base_url}}/api/v1/admin/roles" } },
         { "name": "List Permissions", "request": { "method": "GET", "url": "{{base_url}}/api/v1/admin/permissions" } },
         { "name": "List Audit Events", "request": { "method": "GET", "url": "{{base_url}}/api/v1/admin/audit-events?limit=50" } },
+        { "name": "List User Activity Logs (Tier-Scoped)", "request": { "method": "GET", "url": "{{base_url}}/api/v1/activity-logs?limit=50&offset=0&direction=all" } },
+        { "name": "Filter User Activity Logs by Person & Date", "request": { "method": "GET", "url": "{{base_url}}/api/v1/activity-logs?username=admin&direction=all&from_date=2026-12-01&to_date=2026-12-31&limit=20&offset=0" } },
+        {
+          "name": "Ingest User Activity Logs (Chunked Batch)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json && json.data && Array.isArray(json.data.hash_ids) && json.data.hash_ids.length > 0) {",
+                  "  const store = pm.environment.name ? pm.environment : pm.collectionVariables;",
+                  "  store.set('activity_log_hash_id', json.data.hash_ids[0]);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"batch_session_id\": \"act_postman_batch_01\",\n  \"chunk_index\": 1,\n  \"total_chunks\": 1,\n  \"items\": [\n    {\n      \"actor_username\": \"admin\",\n      \"actor_display_name\": \"Admin Owner\",\n      \"actor_role_name\": \"owner\",\n      \"actor_tier\": 1,\n      \"operation_type\": \"update\",\n      \"module\": \"menu\",\n      \"entity_type\": \"menu_item\",\n      \"entity_id\": \"42\",\n      \"title\": \"Updated Cold Brew Price\",\n      \"summary\": \"Adjusted counter price\",\n      \"before_after\": [\n        { \"field\": \"price\", \"before\": \"160\", \"after\": \"180\" }\n      ],\n      \"day_key\": \"2026-12-30\"\n    }\n  ]\n}" },
+            "url": "{{base_url}}/api/v1/activity-logs"
+          }
+        },
+        { "name": "Delete Activity Log Entry (Owner/Superuser Only)", "request": { "method": "DELETE", "url": "{{base_url}}/api/v1/activity-logs/{{activity_log_hash_id}}" } },
+        {
+          "name": "Purge Activity Logs by Date Scope (Owner/Superuser Only)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"before_day_key\": \"2025-01-01\"\n}" },
+            "url": "{{base_url}}/api/v1/activity-logs/purge"
+          }
+        },
         { "name": "List Failure Logs", "request": { "method": "GET", "url": "{{base_url}}/api/v1/admin/failure-logs?limit=50" } },
         { "name": "List API Keys", "request": { "method": "GET", "url": "{{base_url}}/api/v1/admin/api-keys" } },
         { "name": "List Webhooks", "request": { "method": "GET", "url": "{{base_url}}/api/v1/admin/webhooks" } },
@@ -389,7 +425,35 @@
       "name": "11. Offline Sync & POS Configuration",
       "item": [
         { "name": "Sync Snapshot", "request": { "method": "GET", "url": "{{base_url}}/api/v1/sync/snapshot" } },
-        { "name": "Sync Incremental Pull", "request": { "method": "GET", "url": "{{base_url}}/api/v1/sync/pull?_device_id=pos_terminal_01&limit=200" } },
+        { "name": "Sync Incremental Pull", "request": { "method": "GET", "url": "{{base_url}}/api/v1/sync/pull?_device_id={{device_id}}&limit=200" } },
+        { "name": "Sync Pull Activity Logs (Chunked)", "request": { "method": "GET", "url": "{{base_url}}/api/v1/sync/pull?_device_id={{device_id}}&entity_types=user_activity_logs&limit=100" } },
+        {
+          "name": "Sync Orders Chunk Batch",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"cafeId\": \"coozy_cafe_main\",\n  \"deviceId\": \"{{device_id}}\",\n  \"batchSessionId\": \"ord_sync_postman_01\",\n  \"chunkIndex\": 1,\n  \"totalChunks\": 1,\n  \"batchSize\": 20,\n  \"isLastBatch\": true,\n  \"mutationIds\": [],\n  \"orders\": []\n}" },
+            "url": "{{base_url}}/api/v1/sync/orders/batch"
+          }
+        },
+        {
+          "name": "Sync Invoices Chunk Batch",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"cafeId\": \"coozy_cafe_main\",\n  \"deviceId\": \"{{device_id}}\",\n  \"batchSessionId\": \"inv_sync_postman_01\",\n  \"chunkIndex\": 1,\n  \"totalChunks\": 1,\n  \"batchSize\": 20,\n  \"isLastBatch\": true,\n  \"mutationIds\": [],\n  \"invoices\": []\n}" },
+            "url": "{{base_url}}/api/v1/sync/invoices/batch"
+          }
+        },
+        {
+          "name": "Sync Activity Logs Chunk Batch",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"cafeId\": \"coozy_cafe_main\",\n  \"deviceId\": \"{{device_id}}\",\n  \"batchSessionId\": \"act_sync_postman_01\",\n  \"chunkIndex\": 1,\n  \"totalChunks\": 1,\n  \"batchSize\": 20,\n  \"isLastBatch\": true,\n  \"mutationIds\": [101],\n  \"activityLogs\": [\n    {\n      \"hashId\": \"{{$guid}}\",\n      \"syncOperation\": \"CREATE\",\n      \"actorUsername\": \"admin\",\n      \"actorDisplayName\": \"Admin Owner\",\n      \"actorRoleName\": \"owner\",\n      \"actorTier\": 1,\n      \"operationType\": \"update\",\n      \"module\": \"menu\",\n      \"entityType\": \"menu_item\",\n      \"entityId\": \"42\",\n      \"title\": \"Updated Cold Brew Price\",\n      \"summary\": \"Synced from POS chunk\",\n      \"beforeAfter\": [\n        { \"field\": \"price\", \"before\": \"160\", \"after\": \"180\" }\n      ],\n      \"dayKey\": \"2026-12-30\"\n    }\n  ]\n}" },
+            "url": "{{base_url}}/api/v1/sync/activity-logs/batch"
+          }
+        },
         { "name": "List Sync Conflicts", "request": { "method": "GET", "url": "{{base_url}}/api/v1/sync/conflicts?state=open" } },
         { "name": "Get Profile Settings", "request": { "method": "GET", "url": "{{base_url}}/api/v1/settings/profile" } },
         { "name": "Get Business Profile", "request": { "method": "GET", "url": "{{base_url}}/api/v1/settings/business-profile" } },
@@ -419,6 +483,7 @@
     { "key": "api_key", "value": "", "type": "secret" },
     { "key": "cafe_id", "value": "1", "type": "string" },
     { "key": "cafe_hash_id", "value": "", "type": "string" },
-    { "key": "device_id", "value": "pos-device-01", "type": "string" }
+    { "key": "device_id", "value": "pos-device-01", "type": "string" },
+    { "key": "activity_log_hash_id", "value": "", "type": "string" }
   ]
 }
