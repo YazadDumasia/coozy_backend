@@ -1652,61 +1652,270 @@ mod tests {
         }
     }
 
+    fn strip_test_modules(source: &str) -> &str {
+        if let Some(pos) = source.find("\n#[cfg(test)]\nmod ") {
+            &source[..pos]
+        } else if let Some(pos) = source.find("\n#[cfg(test)]\r\nmod ") {
+            &source[..pos]
+        } else {
+            source
+        }
+    }
+
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("http source dir should be readable")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn has_call_token(haystack: &str, name: &str) -> bool {
+        let needle = format!("{name}(");
+        let bytes = haystack.as_bytes();
+        let mut start = 0;
+        while let Some(idx) = haystack[start..].find(&needle) {
+            let abs = start + idx;
+            let prev_ok = abs == 0 || {
+                let b = bytes[abs - 1];
+                !b.is_ascii_alphanumeric() && b != b'_'
+            };
+            if prev_ok {
+                return true;
+            }
+            start = abs + needle.len();
+        }
+        false
+    }
+
+    fn extract_registered_routes()
+    -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+        let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut files = vec![manifest.join("src/http.rs")];
+        collect_rs_files(&manifest.join("src/http"), &mut files);
+
+        let mut routes: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+            std::collections::BTreeMap::new();
+
+        for file in files {
+            let raw = std::fs::read_to_string(&file).expect("HTTP module should be readable");
+            let src = strip_test_modules(&raw);
+            let mut offset = 0;
+            while let Some(rel_idx) = src[offset..].find(".route(") {
+                let call_start = offset + rel_idx + ".route(".len();
+                let bytes = src.as_bytes();
+                let mut i = call_start;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= bytes.len() || bytes[i] != b'"' {
+                    offset = call_start;
+                    continue;
+                }
+                i += 1;
+                let path_start = i;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                let path = src[path_start..i].to_owned();
+                i += 1; // skip closing quote
+                let expr_start = i;
+                let mut depth: usize = 1;
+                let mut in_str = false;
+                let mut escaped = false;
+                while i < bytes.len() && depth > 0 {
+                    let b = bytes[i];
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match b {
+                            b'"' => in_str = true,
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    i += 1;
+                }
+                let expr = &src[expr_start..i.saturating_sub(1)];
+                let entry = routes.entry(path).or_default();
+                if has_call_token(expr, "any_service") {
+                    entry.insert("get".to_owned());
+                    entry.insert("post".to_owned());
+                    entry.insert("delete".to_owned());
+                } else {
+                    for method in ["get", "post", "put", "patch", "delete"] {
+                        if has_call_token(expr, method) {
+                            entry.insert(method.to_owned());
+                        }
+                    }
+                }
+                offset = i;
+            }
+        }
+        routes
+    }
+
+    fn verify_openapi_refs(node: &serde_json::Value, components: &serde_json::Value) {
+        match node {
+            serde_json::Value::Object(map) => {
+                if let Some(ref_str) = map.get("$ref").and_then(|v| v.as_str()) {
+                    let rest = ref_str
+                        .strip_prefix("#/components/")
+                        .unwrap_or_else(|| panic!("unexpected $ref format: {ref_str}"));
+                    let (kind, name) = rest
+                        .split_once('/')
+                        .unwrap_or_else(|| panic!("invalid component $ref: {ref_str}"));
+                    assert!(
+                        components[kind].get(name).is_some(),
+                        "dangling OpenAPI $ref: {ref_str}"
+                    );
+                }
+                for val in map.values() {
+                    verify_openapi_refs(val, components);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for val in arr {
+                    verify_openapi_refs(val, components);
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[test]
     fn openapi_spec_contains_all_registered_routes_and_valid_summaries() {
         let doc: serde_json::Value = serde_json::from_str(include_str!("../docs/openapi.json"))
             .expect("docs/openapi.json must be valid JSON");
+        let components = &doc["components"];
+        assert!(
+            components["schemas"].is_object()
+                && !components["schemas"].as_object().unwrap().is_empty(),
+            "OpenAPI spec must define reusable components.schemas"
+        );
+        verify_openapi_refs(&doc["paths"], components);
+        verify_openapi_refs(components, components);
+
         let paths = doc["paths"]
             .as_object()
             .expect("OpenAPI spec must define paths object");
-        for expected_path in [
-            "/api/v1/auth/signup",
-            "/api/v1/auth/forgot-password",
-            "/api/v1/auth/reset-password",
-            "/api/v1/auth/mfa/status",
-            "/api/v1/settings/taxes",
-            "/api/v1/settings/discounts",
-            "/api/v1/settings/extra-charges",
-            "/api/v1/settings/payment-modes",
-            "/api/v1/settings/payment-methods",
-            "/api/v1/settings/app",
-            "/api/v1/admin/audit-events",
-            "/api/v1/admin/failure-logs",
-            "/api/v1/admin/webhooks",
-            "/api/v1/integrations/menu",
-            "/api/v1/integrations/orders",
-            "/api/v1/integrations/inventory",
-            "/api/v1/shifts/open",
-            "/api/v1/shifts/current",
-            "/api/v1/shifts/{shift_id}/close",
-            "/api/v1/sync/conflicts",
-            "/api/v1/sync/conflicts/{conflict_id}/resolve",
-            "/api/v1/notifications/stream",
-            "/api/v1/combos",
-            "/api/v1/inventory/alerts",
-            "/api/v1/purchases/bills",
-            "/api/v1/kitchen/items",
-            "/api/v1/loyalty/leaderboard",
-            "/api/v1/mcp",
-            "/swagger-ui",
-            "/swagger-ui/",
-            "/swagger-ui/openapi.json",
-            "/swagger-ui/swagger-ui.css",
-            "/swagger-ui/swagger-ui-bundle.js",
-            "/swagger-ui/swagger-ui-standalone-preset.js",
-            "/swagger-ui/swagger-initializer.js",
-        ] {
+        let registered = extract_registered_routes();
+        assert!(
+            registered.len() >= 170,
+            "expected full router extraction, found {} routes",
+            registered.len()
+        );
+
+        for (reg_path, reg_methods) in &registered {
             let entry = paths
-                .get(expected_path)
-                .unwrap_or_else(|| panic!("missing OpenAPI path {expected_path}"));
+                .get(reg_path)
+                .unwrap_or_else(|| panic!("missing OpenAPI path for mounted route {reg_path}"))
+                .as_object()
+                .expect("path item must be object");
+            for method in reg_methods {
+                assert!(
+                    entry.contains_key(method),
+                    "missing HTTP method {method} on documented path {reg_path}"
+                );
+            }
+        }
+        for spec_path in paths.keys() {
+            assert!(
+                registered.contains_key(spec_path),
+                "OpenAPI documents unmounted path {spec_path}"
+            );
+        }
+
+        let bodyless_mutations: std::collections::HashSet<(&str, &str)> = [
+            ("post", "/api/v1/auth/logout"),
+            ("post", "/api/v1/auth/mfa/setup"),
+            ("post", "/api/v1/sold-out-board/reset-all"),
+            ("patch", "/api/v1/notifications/read-all"),
+            ("patch", "/api/v1/notifications/{notification_id}/read"),
+            ("post", "/api/v1/ws/kitchen/ticket"),
+            ("post", "/api/v1/admin/api-keys/{key_id}/rotate"),
+            ("post", "/api/v1/admin/webhooks/{webhook_id}/rotate-secret"),
+            ("post", "/api/v1/admin/webhooks/{webhook_id}/test"),
+            ("post", "/api/v1/admin/outbox/{event_id}/replay"),
+        ]
+        .into_iter()
+        .collect();
+
+        for (path, entry) in paths {
             let obj = entry.as_object().expect("path item must be object");
-            assert!(!obj.is_empty(), "empty operations for {expected_path}");
-            for op in obj.values() {
+            assert!(!obj.is_empty(), "empty operations for {path}");
+            let mut path_placeholders = Vec::new();
+            let mut scan = path.as_str();
+            while let Some(open) = scan.find('{') {
+                if let Some(close) = scan[open + 1..].find('}') {
+                    path_placeholders.push(&scan[open + 1..open + 1 + close]);
+                    scan = &scan[open + 1 + close + 1..];
+                } else {
+                    break;
+                }
+            }
+            for (method, op) in obj {
+                if !matches!(method.as_str(), "get" | "post" | "put" | "patch" | "delete") {
+                    continue;
+                }
                 let summary = op["summary"].as_str().unwrap_or("");
                 assert!(
                     !summary.trim().is_empty(),
-                    "missing summary for {expected_path}"
+                    "missing summary for {method} {path}"
                 );
+                let desc = op["description"].as_str().unwrap_or("");
+                assert!(
+                    !desc.trim().is_empty(),
+                    "missing description for {method} {path}"
+                );
+                assert!(
+                    op["tags"].as_array().is_some_and(|t| !t.is_empty()),
+                    "missing tags for {method} {path}"
+                );
+                let resps = op["responses"]
+                    .as_object()
+                    .unwrap_or_else(|| panic!("missing responses on {method} {path}"));
+                assert!(
+                    resps
+                        .keys()
+                        .any(|k| k.starts_with('1') || k.starts_with('2')),
+                    "missing 1xx/2xx response on {method} {path}"
+                );
+                for placeholder in &path_placeholders {
+                    let declared = op["parameters"].as_array().is_some_and(|params| {
+                        params.iter().any(|p| {
+                            p["in"] == "path" && p["name"] == *placeholder && p["required"] == true
+                        })
+                    });
+                    assert!(
+                        declared,
+                        "missing required path parameter '{placeholder}' on {method} {path}"
+                    );
+                }
+                if path.starts_with("/api/v1/")
+                    && matches!(method.as_str(), "post" | "put" | "patch")
+                    && !bodyless_mutations.contains(&(method.as_str(), path.as_str()))
+                {
+                    assert!(
+                        op["requestBody"]["content"]["application/json"]["schema"].is_object(),
+                        "missing requestBody JSON schema on {method} {path}"
+                    );
+                }
             }
         }
         assert!(
@@ -1734,6 +1943,80 @@ mod tests {
                 media["example"].is_object(),
                 "expected JSON example on {method} {path}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn full_router_serves_every_documented_openapi_route() {
+        let doc: serde_json::Value = serde_json::from_str(include_str!("../docs/openapi.json"))
+            .expect("docs/openapi.json must be valid JSON");
+        let paths = doc["paths"].as_object().expect("paths object");
+        let app = docs_test_router(true);
+
+        for (template, entry) in paths {
+            let mut concrete_uri = String::with_capacity(template.len() + 64);
+            let mut rest = template.as_str();
+            while let Some(open) = rest.find('{') {
+                concrete_uri.push_str(&rest[..open]);
+                let after_open = &rest[open + 1..];
+                let close = after_open
+                    .find('}')
+                    .unwrap_or_else(|| panic!("unclosed path placeholder in {template}"));
+                let param = &after_open[..close];
+                let replacement = match param {
+                    "role_id" | "leave_id" | "conflict_id" => "1".to_owned(),
+                    "report_name" => "sales-trends".to_owned(),
+                    "drill_down_name" => "period-sales".to_owned(),
+                    "setting_key" => "sample_setting".to_owned(),
+                    _ => Uuid::new_v4().to_string(),
+                };
+                concrete_uri.push_str(&replacement);
+                rest = &after_open[close + 1..];
+            }
+            concrete_uri.push_str(rest);
+            assert!(
+                !concrete_uri.contains('{'),
+                "unsubstituted path template in {template}: {concrete_uri}"
+            );
+
+            for method in entry.as_object().expect("path item").keys() {
+                let req_method = match method.as_str() {
+                    "get" => axum::http::Method::GET,
+                    "post" => axum::http::Method::POST,
+                    "put" => axum::http::Method::PUT,
+                    "patch" => axum::http::Method::PATCH,
+                    "delete" => axum::http::Method::DELETE,
+                    _ => continue,
+                };
+                let mut builder = Request::builder()
+                    .method(req_method.clone())
+                    .uri(&concrete_uri)
+                    .header("x-transaction-id", Uuid::new_v4().to_string());
+                let body = if matches!(
+                    req_method,
+                    axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH
+                ) {
+                    builder = builder.header("content-type", "application/json");
+                    Body::from("{}")
+                } else {
+                    Body::empty()
+                };
+                let response = app
+                    .clone()
+                    .oneshot(builder.body(body).expect("valid request"))
+                    .await
+                    .expect("router should respond");
+                assert_ne!(
+                    response.status(),
+                    axum::http::StatusCode::NOT_FOUND,
+                    "route {method} {template} ({concrete_uri}) hit 404 fallback"
+                );
+                assert_ne!(
+                    response.status(),
+                    axum::http::StatusCode::METHOD_NOT_ALLOWED,
+                    "route {method} {template} ({concrete_uri}) returned 405 Method Not Allowed"
+                );
+            }
         }
     }
 

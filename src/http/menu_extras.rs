@@ -134,10 +134,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
             axum::routing::delete(delete_review),
         )
         .route("/api/v1/combos", get(list_combos).post(create_combo))
-        .route(
-            "/api/v1/combos/reorder",
-            axum::routing::put(reorder_combos),
-        )
+        .route("/api/v1/combos/reorder", axum::routing::put(reorder_combos))
         .route(
             "/api/v1/combos/{combo_id}",
             get(get_combo)

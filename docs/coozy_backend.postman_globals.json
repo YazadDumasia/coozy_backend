@@ -2,18 +2,294 @@
   "id": "coozy-backend-globals",
   "name": "Coozy Backend - Globals",
   "values": [
-    { "key": "base_url", "value": "http://localhost:8081", "type": "default", "enabled": true },
-    { "key": "admin_email", "value": "admin@coozy.local", "type": "default", "enabled": true },
-    { "key": "admin_password", "value": "CoozyAdmin#2026!", "type": "secret", "enabled": true },
-    { "key": "access_token", "value": "", "type": "secret", "enabled": true },
-    { "key": "refresh_token", "value": "", "type": "secret", "enabled": true },
-    { "key": "api_key", "value": "", "type": "secret", "enabled": true },
-    { "key": "cafe_id", "value": "1", "type": "default", "enabled": true },
-    { "key": "cafe_hash_id", "value": "", "type": "default", "enabled": true },
-    { "key": "device_id", "value": "pos-device-01", "type": "default", "enabled": true },
-    { "key": "activity_log_hash_id", "value": "", "type": "default", "enabled": true },
-    { "key": "item_id", "value": "", "type": "default", "enabled": true },
-    { "key": "variation_id", "value": "", "type": "default", "enabled": true }
+    {
+      "key": "base_url",
+      "value": "http://localhost:8081",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "admin_email",
+      "value": "admin@coozy.local",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "admin_password",
+      "value": "CoozyAdmin#2026!",
+      "type": "secret",
+      "enabled": true
+    },
+    {
+      "key": "access_token",
+      "value": "",
+      "type": "secret",
+      "enabled": true
+    },
+    {
+      "key": "refresh_token",
+      "value": "",
+      "type": "secret",
+      "enabled": true
+    },
+    {
+      "key": "api_key",
+      "value": "",
+      "type": "secret",
+      "enabled": true
+    },
+    {
+      "key": "cafe_id",
+      "value": "1",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "cafe_hash_id",
+      "value": "",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "device_id",
+      "value": "pos-device-01",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "activity_log_hash_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "hash_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "user_hash_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "role_id",
+      "value": "4",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "session_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "key_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "webhook_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "event_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "table_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "category_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "subcategory_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "item_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "variation_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "review_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "combo_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "customer_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "reservation_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "waitlist_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "order_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "item_hash_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "notification_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "invoice_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "shift_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "inventory_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "alert_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "bill_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "employee_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "leave_id",
+      "value": "1",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "expenditure_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "recipe_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "conflict_id",
+      "value": "1",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "tax_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "discount_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "charge_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "mode_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "method_id",
+      "value": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "setting_key",
+      "value": "enable_kds_sound",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "report_name",
+      "value": "sales-trends",
+      "type": "default",
+      "enabled": true
+    },
+    {
+      "key": "drill_down_name",
+      "value": "period-sales",
+      "type": "default",
+      "enabled": true
+    }
   ],
   "_postman_variable_scope": "globals"
 }

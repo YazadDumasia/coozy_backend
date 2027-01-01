@@ -1,6 +1,6 @@
 use axum::{
     Json, Router,
-    extract::{Extension, Path, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     middleware,
     response::Response,
@@ -55,6 +55,11 @@ struct ReorderTablesRequest {
     table_ids: Vec<Uuid>,
 }
 
+#[derive(Debug, Deserialize)]
+struct TableListQuery {
+    active: Option<bool>,
+}
+
 #[derive(Debug, Serialize)]
 struct TableData {
     hash_id: Uuid,
@@ -99,6 +104,7 @@ async fn list_tables(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
+    Query(query): Query<TableListQuery>,
 ) -> Result<Response, ApiError> {
     require_read(&auth, meta)?;
     let rows = sqlx::query(
@@ -107,10 +113,12 @@ async fn list_tables(
                nos_of_chairs, is_active, created_at, updated_at
         FROM table_info
         WHERE cafe_id = $1
+          AND ($2::boolean IS NULL OR is_active = $2)
         ORDER BY sort_order_index ASC, table_no ASC
         "#,
     )
     .bind(auth.cafe_id)
+    .bind(query.active)
     .fetch_all(&state.pool)
     .await
     .map_err(|error| ApiError::internal(meta, error))?;
@@ -516,10 +524,17 @@ pub(super) async fn compact_table_scope_after_removal(
 
 #[cfg(test)]
 mod tests {
+    use axum::{body::Body, extract::Extension, http::Request, routing::get};
+    use sqlx::postgres::PgPoolOptions;
+    use tower::ServiceExt;
     use uuid::Uuid;
     use validator::Validate;
 
-    use super::{CreateTableRequest, ReorderTablesRequest, UpdateTableRequest};
+    use super::{
+        AppState, AuthContext, CreateTableRequest, ReorderTablesRequest, TableListQuery,
+        UpdateTableRequest, list_tables,
+    };
+    use crate::{config::RateLimitConfig, error::RequestMeta, security::TokenService};
 
     #[test]
     fn reorder_and_create_table_requests_validate() {
@@ -548,5 +563,48 @@ mod tests {
         }))
         .expect("create table without position should deserialize");
         assert_eq!(create.position, None);
+    }
+
+    #[tokio::test]
+    async fn list_tables_validates_optional_active_query_param() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/coozy")
+            .expect("valid lazy URL");
+        let redis = redis::Client::open("redis://127.0.0.1/").expect("valid redis URL");
+        let tokens = TokenService::new(
+            b"development-only-test-secret-at-least-32-bytes",
+            "coozy-test",
+            "coozy-client-test",
+            900,
+        )
+        .expect("valid key");
+        let state = AppState::new(pool, redis, tokens, RateLimitConfig::default(), Vec::new());
+
+        let app = axum::Router::new()
+            .route("/api/v1/tables", get(list_tables))
+            .with_state(state)
+            .layer(Extension(AuthContext::for_test(
+                1,
+                &["waiter"],
+                &["tables:read"],
+            )))
+            .layer(Extension(RequestMeta {
+                transaction_id: Uuid::new_v4(),
+            }));
+
+        let bad = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/tables?active=notabool")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        let parsed: TableListQuery = serde_json::from_value(serde_json::json!({ "active": true }))
+            .expect("active query param should deserialize");
+        assert_eq!(parsed.active, Some(true));
     }
 }

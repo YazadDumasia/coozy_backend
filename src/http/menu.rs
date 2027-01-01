@@ -111,7 +111,7 @@ struct CategoryData {
     updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, serde::Deserialize)]
 struct SubcategoryData {
     hash_id: Uuid,
     name: String,
@@ -147,6 +147,13 @@ struct MenuItemData {
 #[derive(Debug, serde::Deserialize)]
 struct MenuCategoryQuery {
     search: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct SubcategoryQuery {
+    search: Option<String>,
+    category_hash_id: Option<Uuid>,
     limit: Option<i64>,
 }
 
@@ -583,29 +590,125 @@ async fn list_subcategories(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
-    Query(query): Query<MenuCategoryQuery>,
+    Query(query): Query<SubcategoryQuery>,
 ) -> Result<Response, ApiError> {
     require_read(&auth, meta)?;
-    let _ = query;
-    let rows = sqlx::query(
-        r#"
-        SELECT s.hash_id, s.name, c.hash_id AS category_hash_id,
-               s.is_active, s.position, s.created_at, s.updated_at
-        FROM menu_subcategories s
-        JOIN menu_categories c ON c.id = s.category_id
-        WHERE s.cafe_id = $1 AND s.is_deleted = FALSE AND c.is_deleted = FALSE
-        ORDER BY s.position ASC, s.name ASC
-        LIMIT 500
-        "#,
-    )
-    .bind(auth.cafe_id)
-    .fetch_all(&state.pool)
-    .await
+    let plan = SearchQueryPlan::build_with_config(query.search, &state.search, meta)?;
+    let limit = search::parse_limit(
+        query.limit,
+        state.search.max_limit,
+        state.search.max_limit,
+        meta,
+    )?;
+    let cache_filter = format!(
+        "subcategories:mode={:?}:q={}:cat_uuid={:?}:limit={limit}",
+        plan.mode, plan.raw_normalized, query.category_hash_id
+    );
+    let cache_key = cache::versioned_key(&state.redis, auth.cafe_id, "menu", &cache_filter).await;
+    if let Some(key) = &cache_key
+        && let Some(subcategories) = cache::get::<Vec<SubcategoryData>>(&state.redis, key).await
+    {
+        return Ok(success(
+            meta,
+            StatusCode::OK,
+            "Menu subcategories retrieved successfully.",
+            subcategories,
+        ));
+    }
+    let rows = match plan.mode {
+        SearchMode::Empty => {
+            sqlx::query(
+                r#"
+                SELECT s.hash_id, s.name, c.hash_id AS category_hash_id,
+                       s.is_active, s.position, s.created_at, s.updated_at
+                FROM menu_subcategories s
+                JOIN menu_categories c ON c.id = s.category_id
+                WHERE s.cafe_id = $1
+                  AND s.is_deleted = FALSE
+                  AND c.is_deleted = FALSE
+                  AND ($2::uuid IS NULL OR c.hash_id = $2)
+                ORDER BY s.position ASC, s.name ASC
+                LIMIT $3
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(query.category_hash_id)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await
+        }
+        SearchMode::PrefixOnly => {
+            sqlx::query(
+                r#"
+                SELECT s.hash_id, s.name, c.hash_id AS category_hash_id,
+                       s.is_active, s.position, s.created_at, s.updated_at
+                FROM menu_subcategories s
+                JOIN menu_categories c ON c.id = s.category_id
+                WHERE s.cafe_id = $1
+                  AND s.is_deleted = FALSE
+                  AND c.is_deleted = FALSE
+                  AND ($2::uuid IS NULL OR c.hash_id = $2)
+                  AND lower(s.name) LIKE $3 ESCAPE E'\\'
+                ORDER BY (lower(s.name) = $4) DESC, s.position ASC, s.name ASC
+                LIMIT $5
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(query.category_hash_id)
+            .bind(&plan.prefix_pattern)
+            .bind(&plan.raw_normalized)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await
+        }
+        SearchMode::Full => {
+            let fuzzy = plan.fuzzy_term.as_deref().unwrap_or(&plan.raw_normalized);
+            sqlx::query(
+                r#"
+                SELECT s.hash_id, s.name, c.hash_id AS category_hash_id,
+                       s.is_active, s.position, s.created_at, s.updated_at
+                FROM menu_subcategories s
+                JOIN menu_categories c ON c.id = s.category_id
+                WHERE s.cafe_id = $1
+                  AND s.is_deleted = FALSE
+                  AND c.is_deleted = FALSE
+                  AND ($2::uuid IS NULL OR c.hash_id = $2)
+                  AND (
+                      lower(s.name) LIKE $3 ESCAPE E'\\'
+                      OR lower(s.name) % $4
+                      OR $4 <% lower(s.name)
+                  )
+                ORDER BY
+                    CASE
+                        WHEN lower(s.name) = $4 THEN 4
+                        WHEN lower(s.name) LIKE $5 ESCAPE E'\\' THEN 3
+                        WHEN lower(s.name) LIKE $3 ESCAPE E'\\' THEN 2
+                        ELSE 1
+                    END DESC,
+                    GREATEST(similarity(lower(s.name), $4), word_similarity($4, lower(s.name))) DESC,
+                    s.position ASC,
+                    s.name ASC
+                LIMIT $6
+                "#,
+            )
+            .bind(auth.cafe_id)
+            .bind(query.category_hash_id)
+            .bind(&plan.contains_pattern)
+            .bind(fuzzy)
+            .bind(&plan.prefix_pattern)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await
+        }
+    }
     .map_err(|error| ApiError::internal(meta, error))?;
     let list = rows
         .iter()
         .map(|row| map_subcategory(row, meta))
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(key) = &cache_key {
+        cache::set(&state.redis, key, &list).await;
+    }
     Ok(success(
         meta,
         StatusCode::OK,
@@ -2569,6 +2672,7 @@ mod tests {
     async fn list_menu_endpoints_reject_invalid_pagination_bounds() {
         let app = axum::Router::new()
             .route("/api/v1/menu/categories", get(list_categories))
+            .route("/api/v1/menu/subcategories", get(super::list_subcategories))
             .route("/api/v1/menu/items", get(list_items))
             .with_state(test_state())
             .layer(Extension(AuthContext::for_test(
@@ -2591,6 +2695,54 @@ mod tests {
         assert_eq!(
             cat_res.status(),
             axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        let sub_limit_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/menu/subcategories?limit=501")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sub_limit_res.status(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        let overlong_search = "a".repeat(101);
+        let sub_search_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/menu/subcategories?search={overlong_search}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sub_search_res.status(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        let sub_bad_cat_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/menu/subcategories?category_hash_id=not-a-uuid")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            sub_bad_cat_res.status(),
+            axum::http::StatusCode::BAD_REQUEST
         );
 
         let item_res = app

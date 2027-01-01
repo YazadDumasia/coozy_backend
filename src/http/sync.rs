@@ -478,9 +478,7 @@ async fn apply_generic_mutation_inner(
             for (idx, item) in items.iter().enumerate() {
                 let hash_id = json_uuid(item, &["hashId", "hash_id"])
                     .ok_or_else(|| ApiError::validation(meta, "hashId is required.", "items"))?;
-                let position = json_i32(item, &["position"])
-                    .unwrap_or(idx as i32)
-                    .max(0);
+                let position = json_i32(item, &["position"]).unwrap_or(idx as i32).max(0);
                 sqlx::query(
                     "UPDATE menu_categories SET position = $1, updated_by = $2, updated_at = NOW() \
                      WHERE cafe_id = $3 AND hash_id = $4 AND is_deleted = FALSE",
@@ -696,9 +694,7 @@ async fn apply_generic_mutation_inner(
             for (idx, item) in items.iter().enumerate() {
                 let hash_id = json_uuid(item, &["hashId", "hash_id"])
                     .ok_or_else(|| ApiError::validation(meta, "hashId is required.", "items"))?;
-                let position = json_i32(item, &["position"])
-                    .unwrap_or(idx as i32)
-                    .max(0);
+                let position = json_i32(item, &["position"]).unwrap_or(idx as i32).max(0);
                 sqlx::query(
                     "UPDATE menu_subcategories SET position = $1, updated_by = $2, updated_at = NOW() \
                      WHERE cafe_id = $3 AND hash_id = $4 AND is_deleted = FALSE",
@@ -1265,9 +1261,11 @@ async fn apply_generic_mutation_inner(
                 json_str(&payload, &["tableLabel", "table_label"]).filter(|v| v.len() <= 100);
             let color =
                 json_str(&payload, &["colorValue", "color_value"]).filter(|v| v.len() <= 20);
-            let requested_position =
-                json_i32(&payload, &["sortOrderIndex", "sort_order_index", "position"])
-                    .map(|v| v.max(0));
+            let requested_position = json_i32(
+                &payload,
+                &["sortOrderIndex", "sort_order_index", "position"],
+            )
+            .map(|v| v.max(0));
             let existing_position = sqlx::query_scalar::<_, i32>(
                 "SELECT sort_order_index FROM table_info \
                  WHERE cafe_id = $1 AND (hash_id = $2 OR table_no = $3) \
@@ -4775,35 +4773,35 @@ mod sync_hardening_tests {
     fn deserializes_subcategory_and_combo_reorder_sync_contracts() {
         let sub_reorder: crate::http::sync::BatchMutationsRequest =
             serde_json::from_value(serde_json::json!({
-            "cafeId": "coozy_cafe_main",
-            "deviceId": "pos_terminal_01",
-            "batchId": "batch_sub_reorder",
-            "clientTimestamp": "2026-01-01T12:00:00Z",
-            "mutations": [{
-                "mutationId": 101,
-                "entityType": "subcategories",
-                "operation": "REORDER",
-                "createdAt": "2026-01-01T11:59:00Z",
-                "payload": {
-                    "items": [
-                        { "hashId": Uuid::new_v4(), "position": 0 },
-                        { "hashId": Uuid::new_v4(), "position": 1 }
-                    ]
-                }
-            }, {
-                "mutationId": 102,
-                "entityType": "combos",
-                "operation": "REORDER",
-                "createdAt": "2026-01-01T11:59:01Z",
-                "payload": {
-                    "items": [
-                        { "hashId": Uuid::new_v4(), "sortOrderIndex": 0 },
-                        { "hashId": Uuid::new_v4(), "sortOrderIndex": 1 }
-                    ]
-                }
-            }]
-        }))
-        .expect("subcategory and combo REORDER sync contract should deserialize");
+                "cafeId": "coozy_cafe_main",
+                "deviceId": "pos_terminal_01",
+                "batchId": "batch_sub_reorder",
+                "clientTimestamp": "2026-01-01T12:00:00Z",
+                "mutations": [{
+                    "mutationId": 101,
+                    "entityType": "subcategories",
+                    "operation": "REORDER",
+                    "createdAt": "2026-01-01T11:59:00Z",
+                    "payload": {
+                        "items": [
+                            { "hashId": Uuid::new_v4(), "position": 0 },
+                            { "hashId": Uuid::new_v4(), "position": 1 }
+                        ]
+                    }
+                }, {
+                    "mutationId": 102,
+                    "entityType": "combos",
+                    "operation": "REORDER",
+                    "createdAt": "2026-01-01T11:59:01Z",
+                    "payload": {
+                        "items": [
+                            { "hashId": Uuid::new_v4(), "sortOrderIndex": 0 },
+                            { "hashId": Uuid::new_v4(), "sortOrderIndex": 1 }
+                        ]
+                    }
+                }]
+            }))
+            .expect("subcategory and combo REORDER sync contract should deserialize");
         assert_eq!(sub_reorder.mutations.len(), 2);
     }
 }

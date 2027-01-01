@@ -122,6 +122,11 @@ struct AlertQuery {
     status: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct InventoryListQuery {
+    low_stock_only: Option<bool>,
+}
+
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route(
@@ -182,18 +187,26 @@ async fn list_inventory(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
+    Query(query): Query<InventoryListQuery>,
 ) -> Result<Response, ApiError> {
     require_read(&auth, meta)?;
+    let low_stock_only = query.low_stock_only.unwrap_or(false);
     let rows = sqlx::query(
         r#"
-        SELECT hash_id, name, short_description, purchase_unit,
-               current_stock, cost_per_unit, is_enabled, created_at, updated_at
-        FROM inventory
-        WHERE cafe_id = $1
-        ORDER BY name ASC
+        SELECT i.hash_id, i.name, i.short_description, i.purchase_unit,
+               i.current_stock, i.cost_per_unit, i.is_enabled, i.created_at, i.updated_at
+        FROM inventory i
+        LEFT JOIN stock_thresholds t ON t.inventory_id = i.id AND t.cafe_id = i.cafe_id
+        WHERE i.cafe_id = $1
+          AND (
+              NOT $2::boolean
+              OR (i.is_enabled = TRUE AND i.current_stock <= COALESCE(t.min_threshold, 5))
+          )
+        ORDER BY i.name ASC
         "#,
     )
     .bind(auth.cafe_id)
+    .bind(low_stock_only)
     .fetch_all(&state.pool)
     .await
     .map_err(|error| ApiError::internal(meta, error))?;
@@ -1588,5 +1601,60 @@ fn map_inventory_error(meta: RequestMeta, error: sqlx::Error) -> ApiError {
         ApiError::conflict(meta)
     } else {
         ApiError::internal(meta, error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::Body, extract::Extension, http::Request, routing::get};
+    use sqlx::postgres::PgPoolOptions;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    use super::{AppState, AuthContext, InventoryListQuery, list_inventory};
+    use crate::{config::RateLimitConfig, error::RequestMeta, security::TokenService};
+
+    #[tokio::test]
+    async fn list_inventory_validates_low_stock_only_query_param() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/coozy")
+            .expect("valid lazy URL");
+        let redis = redis::Client::open("redis://127.0.0.1/").expect("valid redis URL");
+        let tokens = TokenService::new(
+            b"development-only-test-secret-at-least-32-bytes",
+            "coozy-test",
+            "coozy-client-test",
+            900,
+        )
+        .expect("valid key");
+        let state = AppState::new(pool, redis, tokens, RateLimitConfig::default(), Vec::new());
+
+        let app = axum::Router::new()
+            .route("/api/v1/inventory", get(list_inventory))
+            .with_state(state)
+            .layer(Extension(AuthContext::for_test(
+                1,
+                &["manager"],
+                &["inventory:read"],
+            )))
+            .layer(Extension(RequestMeta {
+                transaction_id: Uuid::new_v4(),
+            }));
+
+        let bad = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/inventory?low_stock_only=maybe")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        let parsed: InventoryListQuery =
+            serde_json::from_value(serde_json::json!({ "low_stock_only": true }))
+                .expect("low_stock_only query param should deserialize");
+        assert_eq!(parsed.low_stock_only, Some(true));
     }
 }

@@ -598,7 +598,10 @@ docs/
 ├── coozy_backend.postman_environment.json
 ├── coozy_backend.postman_globals.json
 ├── openapi.json
-└── operations.md
+├── operations.md
+└── screens/
+    ├── README.md
+    └── 01..11-*.md
 scripts/
 ├── backup-postgres.sh
 ├── deploy-zero-downtime.sh
@@ -688,6 +691,8 @@ TEST_DATABASE_URL='<isolated-postgresql-url>' \
   cargo test --test migrations -- --ignored
 ```
 
-## Operations documentation
+## API, screen & operations documentation
 
-Additional deployment and operational details are in [docs/operations.md](docs/operations.md).
+- Screen-by-screen Flutter-to-backend mapping, sync entity matrix, RBAC permissions, and payloads live in [docs/screens/README.md](docs/screens/README.md).
+- Complete OpenAPI 3.1.0 specification and Postman collection live in [docs/openapi.json](docs/openapi.json) and [docs/coozy_backend.postman_collection.json](docs/coozy_backend.postman_collection.json).
+- Additional deployment and operational details are in [docs/operations.md](docs/operations.md).
