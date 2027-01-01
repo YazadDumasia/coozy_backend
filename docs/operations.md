@@ -4,15 +4,24 @@
 
 Copy `.env.example` to `.env` for local development and set a real PostgreSQL URL. The checked-in `config/default.toml` intentionally contains no database credentials. Environment variables use the `COOZY__SECTION__KEY` form.
 
-On startup the service connects to PostgreSQL, acquires a PostgreSQL advisory lock, validates and applies embedded Rust migrations, seeds roles and permissions idempotently, then starts the HTTP listener. Migrations are forward-only and transactional; migration checksums detect edits to already-applied versions. No administrator or credential is seeded.
+On startup (`serve`), when `database.auto_migrate = true` (default), the service connects to PostgreSQL, acquires a PostgreSQL advisory lock, validates and applies embedded Rust migrations, seeds roles and permissions idempotently, then starts the HTTP listener. For multi-replica production deployments, set `COOZY__DATABASE__AUTO_MIGRATE=false` on API replicas and run `./coozy_backend migrate` once beforehand (plus `./coozy_backend worker` if running dedicated background workers with `COOZY__SERVER__ENABLE_BACKGROUND_WORKERS=false` on web instances).
 
-`config/default.toml` contains operator defaults for pool sizing, statement/idle-transaction timeouts, UTC database sessions, and rate limits. Override them with `COOZY__SECTION__KEY` environment variables. These are server-side settings, not an admin API; database credentials and PostgreSQL superuser access must never be exposed to the Flutter client. The Compose credentials are for local development only.
+### Expand-and-Contract Migration Discipline
+
+Every schema migration records `min_compatible_version` in `schema_migrations`:
+
+1. **Expand phase (`min_compatible_version < version`):** Only additive, backward-compatible DDL is allowed (nullable columns, new tables, `IF NOT EXISTS` indexes). Existing `v(N-1)` instances continue running alongside `v(N)` canary traffic and can be rolled back to without triggering `SchemaTooNew`. `cargo test` enforces this via `audit_expand_migration_sql`.
+2. **Contract phase (`min_compatible_version == version`):** Drop deprecated columns, tables, or old constraints only in a subsequent release after `v(N-1)` is completely retired and past its rollback window.
+
+`config/default.toml` contains operator defaults for pool sizing, statement/idle-transaction timeouts, UTC database sessions, shutdown drain/grace windows, proxy CIDRs, and rate limits. Override them with `COOZY__SECTION__KEY` environment variables. These are server-side settings, not an admin API; database credentials and PostgreSQL superuser access must never be exposed to the Flutter client. The Compose credentials are for local development only.
 
 ## Rate limiting and authorization
 
-Redis-backed atomic token buckets are shared by all API instances. Defaults are 600 requests/minute per source IP, 10 login attempts/minute per source IP, 300 requests/minute per authenticated user, and the per-key limit configured when an API key is created. Health/readiness probes and CORS preflights are exempt. Responses include `RateLimit-*` headers and a `Retry-After` header when throttled. Redis limiter failures fail closed with `503`; readiness also reports Redis as required.
+Redis-backed atomic token buckets are shared by all API instances. Defaults are 600 requests/minute per source IP, 10 login attempts/minute per source IP, 300 requests/minute per authenticated user, and the per-key limit configured when an API key is created. Health/readiness probes (`/healthz`, `/readyz`) and CORS preflights are exempt. Responses include `RateLimit-*` headers and a `Retry-After` header when throttled. Redis limiter failures fail closed with `503`; readiness also reports Redis as required.
 
-The server uses the TCP peer address by default and ignores forwarding headers from untrusted peers. If deployed behind a proxy, set `server.trusted_proxy_ips` to the exact proxy IPs; only then will the middleware resolve `X-Forwarded-For` from the trusted chain. Keep this list restricted to proxies you operate.
+The server uses the TCP peer address by default and ignores forwarding headers from untrusted peers. If deployed behind a load balancer or reverse proxy, set `server.trusted_proxy_ips` or `server.trusted_proxy_cidrs` (e.g., `COOZY__SERVER__TRUSTED_PROXY_CIDRS=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`); only then will the middleware resolve `X-Forwarded-For` from the trusted chain. Keep this list restricted to proxies you operate.
+
+Read-through Redis cache keys (`coozy:read:{contract}:...`) include an application/schema contract prefix (`server.cache_contract_version`, defaulting to `<app_version>-s<schema_version>`) so concurrent `v1` and `v2` instances never clash on cached JSON shapes.
 
 Every protected operation must check a named permission, and the tenant ID comes from the authenticated identity rather than client input. The generic `staff` role has no `staff:manage` permission. Assign the minimum needed role and permission set.
 
@@ -50,12 +59,16 @@ Set `PGDATABASE` and the libpq connection variables to the isolated restore inst
 
 The service currently uses one PostgreSQL database; it does not claim to implement database sharding. Cafe IDs are the tenant boundary and are included in business records and tenant-leading indexes. Start with a well-sized primary, connection pooling, query plans, and read replicas where appropriate. Shard only after measured capacity requires it. A safe future design needs a control-plane tenant directory mapping each cafe to a shard, tenant-aware connection routing before business queries, a rehearsed tenant migration process, and explicit cross-shard reporting/backup procedures. Splitting rows now without those components would weaken consistency and complicate recovery.
 
-## Health probes
+## Health probes and zero-downtime draining
 
-Every request, including health probes, must include a UUIDv4 `X-Transaction-ID`; the server echoes it in the response header and JSON envelope. Invalid or missing IDs are rejected with `422 VALIDATION_FAILED`.
+API endpoints require a UUIDv4 `X-Transaction-ID`, which the server echoes in the response header and JSON envelope (invalid IDs are rejected with `422 VALIDATION_FAILED`). Standard load balancer probes to `/healthz` and `/readyz` may omit `X-Transaction-ID` (the server generates one automatically), while malformed IDs are still rejected.
 
-- `GET /healthz` reports process liveness only. It remains healthy when a database or cache dependency is unavailable.
-- `GET /readyz` checks PostgreSQL connectivity, the recorded schema version, and Redis availability. It returns `503 SERVICE_UNAVAILABLE` when a required dependency is not ready and does not expose internal diagnostics.
+- `GET /healthz` reports process liveness only (`version`, `schema_version`). It remains `200 OK` during draining and when downstream dependencies blip.
+- `GET /readyz` checks draining status, PostgreSQL connectivity, schema compatibility (`check_schema_readiness`), and Redis availability. It returns `503 SERVICE_UNAVAILABLE` (`Cache-Control: no-store`) immediately on `SIGTERM` or when any required dependency is unhealthy.
+
+On `SIGTERM` / `Ctrl-C`, the server performs a two-phase graceful shutdown:
+1. Marks readiness as draining (`/readyz` -> `503`) while keeping the HTTP listener active for `server.shutdown_drain_delay_seconds` (default `5s`) so the load balancer deregisters the instance without dropping requests.
+2. Broadcasts stream shutdown so KDS WebSockets close cleanly with RFC 6455 `1012 Service Restart`, notification SSE streams emit `event: server_shutdown` (`retry: 1000`) and close, in-flight HTTP requests and background workers finish within `server.shutdown_grace_seconds`, and the PostgreSQL pool closes cleanly.
 
 ## Error contract
 
@@ -105,7 +118,27 @@ PostgreSQL and Redis data are persisted by Compose volumes. The application runs
 
 Podman uses the same Compose file and Dockerfile. Install Podman plus a Compose provider (`podman-compose` or `docker-compose`), then run the equivalent `podman compose up --build -d` commands from the README. Keep the PostgreSQL volume for persistence; remove it only when intentionally resetting the local database. Rootless Podman is supported, and the PostgreSQL/Redis ports should remain private outside local development.
 
-The app image uses a BuildKit-cached Rust build stage on Alpine, a minimal Alpine runtime, a fixed non-root UID, and a read-only root filesystem with only `/tmp` writable. Compose publishes the API on `127.0.0.1:8081` by default (`COOZY_API_PORT` mapped to container port `8080`, with `COOZY_PROFILE=low-resource`), along with loopback-only PostgreSQL and Redis. To test Flutter from another device, set `COOZY_API_BIND_ADDRESS` to the host/LAN address or `0.0.0.0`, then apply a host firewall rule so only trusted devices can reach the published API port.
+The app image uses a BuildKit-cached Rust build stage on Alpine, a minimal Alpine runtime, a fixed non-root UID, and a read-only root filesystem with only `/tmp` writable. Compose places **HAProxy** (`lb`, `haproxy:3.0-alpine`) on `127.0.0.1:8081` routing between `api-blue` and `api-green` slots (`COOZY_PROFILE=low-resource`), along with loopback-only PostgreSQL and Redis. To test Flutter from another device, set `COOZY_API_BIND_ADDRESS` to the host/LAN address or `0.0.0.0`, then apply a host firewall rule so only trusted devices can reach the published API port.
+
+### Zero-downtime Blue/Green, Canary, and Instant Rollback
+
+Use `./scripts/deploy-zero-downtime.sh` for zero-downtime updates behind HAProxy:
+
+```bash
+# Blue/Green (recommended default): build/migrate standby slot, wait for /readyz, switch 100%, keep standby warm
+./scripts/deploy-zero-downtime.sh deploy --mode bluegreen --version v2
+
+# Progressive Canary: shift 1% -> 20% -> 25% -> 50% -> 100% with automatic 5xx/readiness rollback
+./scripts/deploy-zero-downtime.sh deploy --mode canary --steps 1,20,25,50,100 --step-seconds 10 --version v2
+
+# Instant <1s rollback to the warm standby slot
+./scripts/deploy-zero-downtime.sh rollback
+
+# Inspect HAProxy slot weights, status, and request/5xx counts
+./scripts/deploy-zero-downtime.sh status
+```
+
+For multi-node Kubernetes production clusters, see [`deploy/k8s/README.md`](../deploy/k8s/README.md) (Argo Rollouts `1% -> 20% -> 25% -> 50% -> 100%` canary, Prometheus `AnalysisTemplate` auto-rollback, `PreSync` migration `Job`, dedicated worker `Deployment`, and `PodDisruptionBudget`).
 
 ## One-time administrator bootstrap
 

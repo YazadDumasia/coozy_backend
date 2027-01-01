@@ -8,7 +8,7 @@ use axum::{
     Router,
     extract::{
         Extension, Query, State, WebSocketUpgrade,
-        ws::{Message, WebSocket},
+        ws::{CloseFrame, Message, WebSocket},
     },
     http::StatusCode,
     middleware,
@@ -366,12 +366,24 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+pub(super) fn service_restart_close_message() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: 1012,
+        reason: "service restarting".into(),
+    }))
+}
+
 async fn handle_kitchen_socket(
     mut socket: WebSocket,
     state: AppState,
     cafe_hash_id: Uuid,
     _slot_guard: WsConnectionGuard,
 ) {
+    let mut shutdown = state.subscribe_shutdown();
+    if *shutdown.borrow() {
+        let _ = socket.send(service_restart_close_message()).await;
+        return;
+    }
     let channel = format!("kds:cafe:{cafe_hash_id}");
     let redis = match state.redis.get_async_pubsub().await {
         Ok(connection) => connection,
@@ -394,6 +406,12 @@ async fn handle_kitchen_socket(
 
     loop {
         tokio::select! {
+            changed = shutdown.changed(), if !*shutdown.borrow() => {
+                if changed.is_ok() && *shutdown.borrow() {
+                    let _ = socket.send(service_restart_close_message()).await;
+                    break;
+                }
+            }
             _ = &mut idle => {
                 let _ = socket.send(Message::Close(None)).await;
                 break;
@@ -480,5 +498,16 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn service_restart_close_frame_uses_rfc6455_1012() {
+        match super::service_restart_close_message() {
+            Message::Close(Some(frame)) => {
+                assert_eq!(frame.code, 1012);
+                assert!(!frame.reason.is_empty());
+            }
+            other => panic!("expected close frame, got {other:?}"),
+        }
     }
 }

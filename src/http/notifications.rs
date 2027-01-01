@@ -225,7 +225,7 @@ async fn stream_notifications(
         .await
         .map_err(|error| ApiError::dependency_unavailable(meta, error))?;
 
-    let stream = async_stream_channel(pubsub);
+    let stream = async_stream_channel(pubsub, state.subscribe_shutdown());
     Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(20))
@@ -233,22 +233,103 @@ async fn stream_notifications(
     ))
 }
 
+enum SseStep {
+    Payload(String),
+    Closed,
+    Shutdown,
+}
+
+fn shutdown_sse_event() -> Event {
+    Event::default()
+        .event("server_shutdown")
+        .retry(Duration::from_secs(1))
+        .data("reconnect")
+}
+
+async fn await_next_or_shutdown<F>(
+    next_message: F,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+) -> SseStep
+where
+    F: std::future::Future<Output = Option<String>>,
+{
+    if *shutdown.borrow() {
+        return SseStep::Shutdown;
+    }
+    tokio::select! {
+        changed = shutdown.changed() => {
+            if changed.is_ok() && *shutdown.borrow() {
+                SseStep::Shutdown
+            } else {
+                SseStep::Closed
+            }
+        }
+        msg = next_message => match msg {
+            Some(text) => SseStep::Payload(text),
+            None => SseStep::Closed,
+        }
+    }
+}
+
 fn async_stream_channel(
     pubsub: redis::aio::PubSub,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
-    futures_util::stream::unfold(pubsub, |mut pubsub| async move {
-        let mut msg_stream = pubsub.on_message();
-        let next = msg_stream.next().await;
-        drop(msg_stream);
-        match next {
-            Some(msg) => {
-                let text = msg.get_payload::<String>().unwrap_or_default();
-                let event = Event::default().event("cafe_event").data(text);
-                Some((Ok(event), pubsub))
+    futures_util::stream::unfold(
+        (pubsub, shutdown, false),
+        |(mut pubsub, mut shutdown, finished)| async move {
+            if finished {
+                return None;
             }
-            None => None,
-        }
-    })
+            let step = {
+                let mut msg_stream = pubsub.on_message();
+                await_next_or_shutdown(
+                    async {
+                        msg_stream
+                            .next()
+                            .await
+                            .map(|msg| msg.get_payload::<String>().unwrap_or_default())
+                    },
+                    &mut shutdown,
+                )
+                .await
+            };
+            match step {
+                SseStep::Payload(text) => {
+                    let event = Event::default().event("cafe_event").data(text);
+                    Some((Ok(event), (pubsub, shutdown, false)))
+                }
+                SseStep::Shutdown => Some((Ok(shutdown_sse_event()), (pubsub, shutdown, true))),
+                SseStep::Closed => None,
+            }
+        },
+    )
+}
+
+#[cfg(test)]
+fn sse_stream_with_shutdown<S>(
+    stream: S,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> impl futures_util::Stream<Item = Result<Event, Infallible>>
+where
+    S: futures_util::Stream<Item = String> + Send + Unpin,
+{
+    futures_util::stream::unfold(
+        (stream, shutdown, false),
+        |(mut stream, mut shutdown, finished)| async move {
+            if finished {
+                return None;
+            }
+            match await_next_or_shutdown(stream.next(), &mut shutdown).await {
+                SseStep::Payload(text) => {
+                    let event = Event::default().event("cafe_event").data(text);
+                    Some((Ok(event), (stream, shutdown, false)))
+                }
+                SseStep::Shutdown => Some((Ok(shutdown_sse_event()), (stream, shutdown, true))),
+                SseStep::Closed => None,
+            }
+        },
+    )
 }
 
 async fn mark_notification_read(
@@ -385,5 +466,30 @@ mod tests {
         );
         assert!(page_size(Some(0), meta).is_err());
         assert!(page_size(Some(101), meta).is_err());
+    }
+
+    #[tokio::test]
+    async fn sse_stream_emits_reconnect_and_terminates_on_shutdown() {
+        use futures_util::StreamExt;
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let stream = super::sse_stream_with_shutdown(futures_util::stream::pending::<String>(), rx);
+        tokio::pin!(stream);
+
+        let tx_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let _ = tx.send(true);
+        });
+
+        let first = stream.next().await;
+        assert!(
+            matches!(first, Some(Ok(_))),
+            "shutdown should emit a reconnect SSE event before closing"
+        );
+        let second = stream.next().await;
+        assert!(
+            second.is_none(),
+            "SSE stream must terminate cleanly after shutdown event"
+        );
+        let _ = tx_task.await;
     }
 }

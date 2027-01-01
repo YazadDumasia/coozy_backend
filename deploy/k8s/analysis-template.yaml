@@ -1,0 +1,33 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: coozy-canary-health
+  labels:
+    app.kubernetes.io/name: coozy-backend
+spec:
+  args:
+    - name: service-name
+      value: coozy-api-canary
+    - name: prometheus-address
+      value: http://prometheus-operated.monitoring.svc:9090
+  metrics:
+    - name: canary-5xx-ratio
+      interval: 30s
+      failureLimit: 2
+      successCondition: result[0] <= 0.02
+      provider:
+        prometheus:
+          address: "{{args.prometheus-address}}"
+          query: |
+            sum(rate(coozy_http_responses_total{service="{{args.service-name}}",class="5xx"}[2m]))
+            /
+            clamp_min(sum(rate(coozy_http_requests_total{service="{{args.service-name}}"}[2m])), 1)
+    - name: canary-circuit-breakers-healthy
+      interval: 30s
+      failureLimit: 2
+      successCondition: result[0] < 1
+      provider:
+        prometheus:
+          address: "{{args.prometheus-address}}"
+          query: |
+            max(coozy_circuit_breaker_state{service="{{args.service-name}}",state="open"}) or vector(0)

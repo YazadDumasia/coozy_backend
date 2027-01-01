@@ -3,6 +3,7 @@ target
 .env
 .env.*
 backups
+deploy
 scripts/*
 !scripts/docker-entrypoint.sh
 tests

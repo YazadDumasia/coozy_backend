@@ -1,8 +1,55 @@
+use std::sync::{OnceLock, RwLock};
+
 use redis::Client as RedisClient;
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
 const CACHE_TTL_SECONDS: u64 = 45;
+
+fn contract_version_store() -> &'static RwLock<String> {
+    static CONTRACT: OnceLock<RwLock<String>> = OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        RwLock::new(format!(
+            "{}-s{}",
+            env!("CARGO_PKG_VERSION"),
+            crate::database::CURRENT_SCHEMA_VERSION
+        ))
+    })
+}
+
+pub(crate) fn configure_contract_version(version: &str) {
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = contract_version_store().write() {
+        *guard = trimmed.to_owned();
+    }
+}
+
+pub(crate) fn contract_version() -> String {
+    contract_version_store()
+        .read()
+        .map(|guard| guard.clone())
+        .unwrap_or_else(|_| {
+            format!(
+                "{}-s{}",
+                env!("CARGO_PKG_VERSION"),
+                crate::database::CURRENT_SCHEMA_VERSION
+            )
+        })
+}
+
+pub(super) fn read_cache_key(
+    contract: &str,
+    namespace: &str,
+    cafe_id: i64,
+    generation: u64,
+    filter: &str,
+) -> String {
+    let filter_hash = Sha256::digest(filter.as_bytes());
+    format!("coozy:read:{contract}:{namespace}:{cafe_id}:{generation}:{filter_hash:x}")
+}
 
 pub(super) async fn versioned_key(
     redis: &RedisClient,
@@ -36,9 +83,12 @@ pub(super) async fn versioned_key(
             return None;
         }
     };
-    let filter_hash = Sha256::digest(filter.as_bytes());
-    Some(format!(
-        "coozy:read:{namespace}:{cafe_id}:{version}:{filter_hash:x}"
+    Some(read_cache_key(
+        &contract_version(),
+        namespace,
+        cafe_id,
+        version,
+        filter,
     ))
 }
 
@@ -137,5 +187,16 @@ mod tests {
             Some("latte".to_owned())
         );
         assert!(normalize_search_term(Some("x".repeat(101)), meta).is_err());
+    }
+
+    #[test]
+    fn read_cache_key_isolates_by_contract_version() {
+        let k1 = super::read_cache_key("0.1.0-s1", "menu", 7, 3, "q=latte");
+        let k1_again = super::read_cache_key("0.1.0-s1", "menu", 7, 3, "q=latte");
+        let k2 = super::read_cache_key("0.2.0-s2", "menu", 7, 3, "q=latte");
+
+        assert_eq!(k1, k1_again);
+        assert_ne!(k1, k2);
+        assert!(k1.starts_with("coozy:read:0.1.0-s1:menu:7:3:"));
     }
 }

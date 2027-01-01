@@ -50,18 +50,18 @@ cargo build --release
 docker compose up -d --build
 ```
 
-(To build only the API image first without starting containers, run `docker build -t coozy-backend:local .` or `docker compose build api`.)
+(To build only the API image first without starting containers, run `docker build -t coozy-backend:local .` or `docker compose build api-blue`.)
 
 What `docker compose up -d --build` does automatically:
 1. A lightweight `secrets` init container (`alpine:3.23`) generates persistent random credentials (`postgres_password`, `redis_password`, `jwt_secret`) inside the `coozy_secrets` Docker volume if you have not created a `.env` file.
 2. `postgres` (`postgres:19-alpine`, database `coozythecafe`) and `redis` (`redis:7.2.17-alpine`) start and pass healthchecks.
-3. The `api` container starts, connects to PostgreSQL and Redis, automatically applies the **embedded schema migration** (`73` tables), seeds the RBAC catalog (**8 roles** and **33 permissions**), provisions the default cafe and administrator account from [`config/default.toml`](./config/default.toml) (`[bootstrap]`) if no admin exists yet, and enables Swagger UI (`COOZY__SERVER__ENABLE_DOCS=true` by default in [`docker-compose.yml`](./docker-compose.yml)).
+3. `api-blue` starts, connects to PostgreSQL and Redis, automatically applies the **embedded schema migration** (`73` tables), seeds the RBAC catalog (**8 roles** and **33 permissions**), provisions the default cafe and administrator account from [`config/default.toml`](./config/default.toml) (`[bootstrap]`) if no admin exists yet, and enables Swagger UI (`COOZY__SERVER__ENABLE_DOCS=true` by default in [`docker-compose.yml`](./docker-compose.yml)). Once `api-blue` passes `/readyz`, the **HAProxy** load balancer (`lb`) begins routing port `8081` with zero-downtime Blue/Green and Canary support (`api-green` standby slot).
 
 Wait ~10–15 seconds, then verify every service is `(healthy)`:
 
 ```bash
 docker compose ps
-docker compose logs -f api
+docker compose logs -f lb api-blue
 ```
 
 Default loopback ports exposed on your machine (override in `.env` if needed):
@@ -78,9 +78,12 @@ newgrp docker <<< "docker compose up -d --build"
 Common Docker lifecycle commands:
 
 ```bash
-docker compose build api && docker compose up -d api   # Rebuild & restart API after code edits
-docker compose down                                   # Stop containers (keeps DB, Redis, & secret volumes)
-docker compose down -v                                # Stop containers AND wipe volumes (fresh DB reset)
+./scripts/deploy-zero-downtime.sh deploy --mode bluegreen --version v2                      # Zero-downtime Blue/Green rollout (recommended)
+./scripts/deploy-zero-downtime.sh deploy --mode canary --steps 1,20,25,50,100 --version v2  # Progressive canary rollout with auto-rollback
+./scripts/deploy-zero-downtime.sh rollback                                                  # Instant <1s traffic rollback to warm standby
+./scripts/deploy-zero-downtime.sh status                                                    # Inspect HAProxy slot status, weights, and 5xx counts
+docker compose down                                                                         # Stop containers (keeps DB, Redis, & secret volumes)
+docker compose down -v                                                                      # Stop containers AND wipe volumes (fresh DB reset)
 ```
 
 > **Note on `.env`:** You do **not** need `.env` for Docker. If you create one with `./scripts/setup-local.sh`, avoid overwriting `COOZY_POSTGRES_PASSWORD` later while keeping the old `coozy_postgres` volume (PostgreSQL only initializes the password when creating the volume the first time). For a Flutter emulator or trusted LAN device, set `COOZY_API_BIND_ADDRESS=0.0.0.0` in `.env` and restrict access with your host firewall.
@@ -172,7 +175,7 @@ The same `docker-compose.yml` and Dockerfile work with Podman. `podman compose` 
 podman compose version
 podman compose up --build -d
 podman compose ps
-podman compose logs -f api
+podman compose logs -f lb api-blue
 ```
 
 The API is available at `http://localhost:8081`. Stop containers with `podman compose down`; `podman compose down -v` also removes the PostgreSQL data volume. Keep the volume if you need the database data. The build uses `.containerignore` so local secrets, Git data, and database backups are not sent to the image builder.
@@ -247,7 +250,7 @@ If you want to run the API locally on your machine while connecting to an extern
      cargo run
      ```
 
-5. **Verify & log in:** check `http://127.0.0.1:8081/readyz` (with `X-Transaction-ID`) or open <http://127.0.0.1:8081/swagger-ui> and sign in with `admin@coozy.local` / `CoozyAdmin#2026!` (or your overridden `COOZY__BOOTSTRAP__*` credentials).
+5. **Verify & log in:** check `http://127.0.0.1:8081/readyz` or open <http://127.0.0.1:8081/swagger-ui> and sign in with `admin@coozy.local` / `CoozyAdmin#2026!` (or your overridden `COOZY__BOOTSTRAP__*` credentials).
 
 Generate a secure JWT secret:
 
@@ -285,7 +288,7 @@ To disable automatic bootstrap (`COOZY__BOOTSTRAP__ENABLED=false`) or create add
    With Docker Compose:
 
    ```bash
-   docker compose exec -it api /app/entrypoint.sh bootstrap-admin \
+   docker compose exec -it api-blue /app/entrypoint.sh bootstrap-admin \
      --cafe-name "Coozy Cafe" \
      --first-name "Cafe" \
      --last-name "Owner" \
@@ -395,20 +398,18 @@ Authenticated users with `notifications:read` can poll `GET /api/v1/notification
 
 ## API testing, token generation, and Swagger UI
 
-The examples below assume port `8081` (the Docker Compose, `.env.example`, and `low-resource` default; use `8080` when running bare `config/default.toml`). Every HTTP request except `/swagger-ui`, `/swagger-ui/`, `/swagger-ui/openapi.json`, and Swagger UI assets (when `enable_docs = true`) requires a UUIDv4 `X-Transaction-ID` header; Swagger UI injects it automatically on **Try it out** requests.
+The examples below assume port `8081` (the Docker Compose, `.env.example`, and `low-resource` default; use `8080` when running bare `config/default.toml`). Every HTTP API request except `/healthz`, `/readyz`, `/swagger-ui`, `/swagger-ui/`, `/swagger-ui/openapi.json`, and Swagger UI assets (when `enable_docs = true`) requires a UUIDv4 `X-Transaction-ID` header; Swagger UI injects it automatically on **Try it out** requests.
 
 ### 1. Check health and readiness
 
 ```bash
-curl -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174003' \
-  http://localhost:8081/healthz
+curl http://localhost:8081/healthz
 
-curl -H 'X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174004' \
-  http://localhost:8081/readyz
+curl http://localhost:8081/readyz
 ```
 
 - `/healthz`: process liveness (`200 OK`, exempt from Redis rate limiting).
-- `/readyz`: verifies PostgreSQL connectivity, expected schema version, and Redis `PING` (`503 SERVICE_UNAVAILABLE` if any dependency is down).
+- `/readyz`: verifies draining state, PostgreSQL connectivity, compatible schema version, and Redis `PING` (`503 SERVICE_UNAVAILABLE` during shutdown drain or dependency failure; exempt from Redis rate limiting).
 
 ### 2. Generate tokens (`signup` or `login`)
 
@@ -456,7 +457,7 @@ export REFRESH_TOKEN="$(python3 -c 'import json,sys; print(json.load(sys.stdin)[
 
 ### 3. Open and use Swagger UI smoothly
 
-1. In local Docker Compose, Swagger UI is enabled by default (`COOZY__SERVER__ENABLE_DOCS=true`; to disable it, set `COOZY__SERVER__ENABLE_DOCS=false` in `.env` and run `docker compose up -d api`). When running natively with Cargo without `.env`, export `COOZY__SERVER__ENABLE_DOCS=true` first (`config/default.toml` keeps `enable_docs = false`).
+1. In local Docker Compose, Swagger UI is enabled by default (`COOZY__SERVER__ENABLE_DOCS=true`; to disable it, set `COOZY__SERVER__ENABLE_DOCS=false` in `.env` and run `./scripts/deploy-zero-downtime.sh deploy --mode bluegreen`). When running natively with Cargo without `.env`, export `COOZY__SERVER__ENABLE_DOCS=true` first (`config/default.toml` keeps `enable_docs = false`).
 
 2. Open <http://localhost:8081/swagger-ui> in your browser.
 3. Swagger UI loads the OpenAPI 3.1.0 spec from `/swagger-ui/openapi.json` and automatically attaches a UUIDv4 `X-Transaction-ID` header on **Try it out → Execute** calls.

@@ -1,9 +1,9 @@
+use std::net::IpAddr;
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
-use std::{collections::HashSet, net::IpAddr};
 
 use axum::{
     Json, Router,
@@ -19,15 +19,15 @@ use redis::Client as RedisClient;
 use redis::aio::ConnectionManager;
 use serde::Serialize;
 use sqlx::PgPool;
-use tokio::sync::{Notify, OnceCell, Semaphore};
+use tokio::sync::{Notify, OnceCell, Semaphore, watch};
 use tokio::time::timeout;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
 use uuid::Uuid;
 
 use crate::{
-    config::{AppConfig, RateLimitConfig, SearchConfig},
-    database::CURRENT_SCHEMA_VERSION,
+    config::{AppConfig, RateLimitConfig, SearchConfig, TrustedProxies},
+    database::{CURRENT_SCHEMA_VERSION, check_schema_readiness},
     error::{ApiError, FailureCode, RequestMeta},
     security::{PasswordService, TokenService},
 };
@@ -36,7 +36,7 @@ mod activity_logs;
 mod admin_users;
 mod api_keys;
 mod auth;
-mod cache;
+pub(crate) mod cache;
 mod circuit_breaker;
 mod customers;
 mod financial;
@@ -84,7 +84,10 @@ pub struct AppState {
     passwords: Arc<PasswordService>,
     rate_limit: RateLimitConfig,
     search: SearchConfig,
-    trusted_proxy_ips: Arc<HashSet<IpAddr>>,
+    trusted_proxies: Arc<TrustedProxies>,
+    app_version: Arc<str>,
+    draining: Arc<AtomicBool>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
     rate_limit_redis: Arc<OnceCell<ConnectionManager>>,
     cors_allowed_origins: Arc<Vec<String>>,
     enable_docs: bool,
@@ -112,6 +115,7 @@ impl AppState {
     ) -> Self {
         let passwords =
             PasswordService::new(65_536, 3, 2).expect("default Argon2id parameters are valid");
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             pool,
             redis,
@@ -120,7 +124,12 @@ impl AppState {
             passwords: Arc::new(passwords),
             rate_limit,
             search: SearchConfig::default(),
-            trusted_proxy_ips: Arc::new(trusted_proxy_ips.into_iter().collect()),
+            trusted_proxies: Arc::new(TrustedProxies::from_ips(trusted_proxy_ips)),
+            app_version: Arc::from(
+                option_env!("COOZY_APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+            ),
+            draining: Arc::new(AtomicBool::new(false)),
+            shutdown_tx: Arc::new(shutdown_tx),
             rate_limit_redis: Arc::new(OnceCell::new()),
             cors_allowed_origins: Arc::new(vec![
                 "http://localhost".to_owned(),
@@ -154,6 +163,10 @@ impl AppState {
     ) -> Self {
         let database_max_connections = config.database.max_connections.max(1);
         let mcp_permits = (database_max_connections.saturating_sub(2)).max(1) as usize;
+        let (shutdown_tx, _) = watch::channel(false);
+        let trusted_proxies = config.server.trusted_proxies().unwrap_or_else(|_| {
+            TrustedProxies::from_ips(config.server.trusted_proxy_ips.iter().copied())
+        });
         Self {
             pool,
             redis,
@@ -162,7 +175,10 @@ impl AppState {
             passwords: Arc::new(passwords),
             rate_limit: config.rate_limit,
             search: config.search.clone(),
-            trusted_proxy_ips: Arc::new(config.server.trusted_proxy_ips.iter().copied().collect()),
+            trusted_proxies: Arc::new(trusted_proxies),
+            app_version: Arc::from(config.server.effective_app_version()),
+            draining: Arc::new(AtomicBool::new(false)),
+            shutdown_tx: Arc::new(shutdown_tx),
             rate_limit_redis: Arc::new(OnceCell::new()),
             cors_allowed_origins: Arc::new(config.server.cors_allowed_origins.clone()),
             enable_docs: config.server.enable_docs,
@@ -229,6 +245,26 @@ impl AppState {
         self.database_max_connections
     }
 
+    pub fn begin_drain(&self) {
+        self.draining.store(true, Ordering::Release);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    pub fn signal_stream_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn app_version(&self) -> &str {
+        &self.app_version
+    }
+
     pub async fn initialize_rate_limiter(&self) -> Result<(), redis::RedisError> {
         self.redis_connection().await.map(|_| ())
     }
@@ -255,8 +291,10 @@ struct SuccessEnvelope<T> {
 }
 
 #[derive(Serialize)]
-struct HealthStatus {
+struct HealthStatus<'a> {
     status: &'static str,
+    version: &'a str,
+    schema_version: i64,
 }
 
 #[derive(Clone, Copy)]
@@ -402,7 +440,7 @@ async fn enforce_rate_limit(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    if path == "/healthz" || request.method() == Method::OPTIONS {
+    if matches!(path, "/healthz" | "/readyz") || request.method() == Method::OPTIONS {
         return next.run(request).await;
     }
 
@@ -421,7 +459,7 @@ async fn enforce_rate_limit(
             trusted_client_ip(
                 remote_addr.ip(),
                 request.headers().get_all("x-forwarded-for"),
-                &state.trusted_proxy_ips,
+                &state.trusted_proxies,
             )
         })
         .map_or_else(|| "unattributed-client".to_owned(), |peer| peer.to_string());
@@ -506,9 +544,9 @@ async fn enforce_rate_limit(
 fn trusted_client_ip<'a>(
     remote_ip: IpAddr,
     forwarded_for: impl IntoIterator<Item = &'a HeaderValue>,
-    trusted_proxy_ips: &HashSet<IpAddr>,
+    trusted_proxies: &TrustedProxies,
 ) -> IpAddr {
-    if !trusted_proxy_ips.contains(&remote_ip) {
+    if !trusted_proxies.contains(remote_ip) {
         return remote_ip;
     }
 
@@ -531,7 +569,7 @@ fn trusted_client_ip<'a>(
     forwarded_ips
         .into_iter()
         .rev()
-        .find(|ip| !trusted_proxy_ips.contains(ip))
+        .find(|ip| !trusted_proxies.contains(*ip))
         .unwrap_or(remote_ip)
 }
 
@@ -566,7 +604,9 @@ async fn log_api_failure(
         });
     let response = next.run(request).await;
     let status = response.status();
-    if !status.is_client_error() && !status.is_server_error() {
+    if (!status.is_client_error() && !status.is_server_error())
+        || (request_path == "/readyz" && state.is_draining())
+    {
         return response;
     }
     let actor = response
@@ -630,12 +670,19 @@ async fn log_api_failure(
     response
 }
 
-async fn liveness(Extension(meta): Extension<RequestMeta>) -> impl IntoResponse {
+async fn liveness(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+) -> impl IntoResponse {
     success(
         meta,
         StatusCode::OK,
         "Process is alive.",
-        HealthStatus { status: "ok" },
+        HealthStatus {
+            status: "ok",
+            version: state.app_version(),
+            schema_version: state.schema_version,
+        },
     )
 }
 
@@ -721,6 +768,8 @@ async fn metrics(
     let ws_active = websocket::active_connection_count();
     let db_cb_state = state.db_breaker.state();
     let redis_cb_state = state.redis_breaker.state();
+    let draining = u8::from(state.is_draining());
+    let app_version = state.app_version();
     let cb_val = |s: circuit_breaker::CircuitState| match s {
         circuit_breaker::CircuitState::Closed => 0,
         circuit_breaker::CircuitState::HalfOpen => 1,
@@ -730,6 +779,12 @@ async fn metrics(
         "# HELP coozy_backend_up Backend process is running.\n\
          # TYPE coozy_backend_up gauge\n\
          coozy_backend_up 1\n\
+         # HELP coozy_build_info Build version and expected schema version of this instance.\n\
+         # TYPE coozy_build_info gauge\n\
+         coozy_build_info{{version=\"{app_version}\",schema_version=\"{schema_version}\"}} 1\n\
+         # HELP coozy_backend_draining Instance is draining traffic before shutdown (1=draining, 0=active).\n\
+         # TYPE coozy_backend_draining gauge\n\
+         coozy_backend_draining {draining}\n\
          # HELP coozy_schema_version Active PostgreSQL schema version expected by binary.\n\
          # TYPE coozy_schema_version gauge\n\
          coozy_schema_version {schema_version}\n\
@@ -794,11 +849,21 @@ async fn readiness(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
 ) -> Result<Response, ApiError> {
+    if state.is_draining() {
+        let mut resp = ApiError::service_unavailable(meta).into_response();
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok(resp);
+    }
     if let Err(retry_after) = state.db_breaker.allow_request() {
         let mut resp = ApiError::service_unavailable(meta).into_response();
         if let Ok(val) = HeaderValue::from_str(&retry_after.as_secs().max(1).to_string()) {
             resp.headers_mut().insert(header::RETRY_AFTER, val);
         }
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return Ok(resp);
     }
 
@@ -806,18 +871,16 @@ async fn readiness(
         let _: i32 = sqlx::query_scalar("SELECT 1")
             .fetch_one(&state.pool)
             .await?;
-        sqlx::query_scalar::<_, Option<i64>>("SELECT MAX(version) FROM schema_migrations")
-            .fetch_one(&state.pool)
-            .await
+        sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
+            "SELECT MAX(version), COALESCE(MAX(min_compatible_version), 1) FROM schema_migrations",
+        )
+        .fetch_one(&state.pool)
+        .await
     };
     let database_ready = match timeout(Duration::from_secs(2), database_check).await {
-        Ok(Ok(Some(version))) => {
+        Ok(Ok((max_version, required_min_version))) => {
             state.db_breaker.record_success();
-            version >= state.schema_version
-        }
-        Ok(Ok(None)) => {
-            state.db_breaker.record_success();
-            false
+            check_schema_readiness(max_version, required_min_version, state.schema_version)
         }
         Ok(Err(error)) => {
             state.db_breaker.record_failure();
@@ -834,6 +897,8 @@ async fn readiness(
         if let Ok(val) = HeaderValue::from_str(&retry_after.as_secs().max(1).to_string()) {
             resp.headers_mut().insert(header::RETRY_AFTER, val);
         }
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return Ok(resp);
     }
 
@@ -863,12 +928,19 @@ async fn readiness(
         return Err(ApiError::service_unavailable(meta));
     }
 
-    Ok(success(
+    let mut resp = success(
         meta,
         StatusCode::OK,
         "Service is ready.",
-        HealthStatus { status: "ready" },
-    ))
+        HealthStatus {
+            status: "ready",
+            version: state.app_version(),
+            schema_version: state.schema_version,
+        },
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
 }
 
 fn success<T: Serialize>(
@@ -926,8 +998,11 @@ async fn request_context(
 
     let is_mcp_without_header =
         request.uri().path() == "/api/v1/mcp" && raw_transaction_header.is_none();
+    let is_probe_without_header =
+        matches!(request.uri().path(), "/healthz" | "/readyz") && raw_transaction_header.is_none();
     if transaction_id.is_none()
         && !is_mcp_without_header
+        && !is_probe_without_header
         && !is_public_docs_asset(request.uri().path(), state.enable_docs)
     {
         let response = ApiError::validation(
@@ -1123,10 +1198,11 @@ async fn security_headers(request: Request<Body>, next: Next) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, net::IpAddr};
+    use std::net::IpAddr;
 
     use super::{
-        AppState, TokenService, not_found, parse_transaction_id, router, trusted_client_ip,
+        AppState, TokenService, TrustedProxies, not_found, parse_transaction_id, router,
+        trusted_client_ip,
     };
     use axum::{
         body::{Body, to_bytes},
@@ -1177,7 +1253,7 @@ mod tests {
         let second_proxy: IpAddr = "10.0.0.2".parse().expect("static IP should parse");
         let client: IpAddr = "198.51.100.7".parse().expect("static IP should parse");
         let direct_peer: IpAddr = "203.0.113.9".parse().expect("static IP should parse");
-        let trusted_proxies = HashSet::from([proxy, second_proxy]);
+        let trusted_proxies = TrustedProxies::from_ips([proxy, second_proxy]);
         let forwarded = HeaderValue::from_static("198.51.100.7, 10.0.0.2");
 
         assert_eq!(
@@ -1239,7 +1315,7 @@ mod tests {
         let response = test_router()
             .oneshot(
                 Request::builder()
-                    .uri("/healthz")
+                    .uri("/api/v1/tables")
                     .body(Body::empty())
                     .expect("request should be well-formed"),
             )
@@ -1268,6 +1344,106 @@ mod tests {
             serde_json::from_slice(&body).expect("error response should be JSON");
         assert_eq!(json["success"], false);
         assert_eq!(json["error"]["code"], "VALIDATION_FAILED");
+    }
+
+    #[tokio::test]
+    async fn health_and_readiness_probes_allow_headerless_lb_requests_and_report_draining() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/coozy")
+            .expect("test database URL should be valid");
+        let redis =
+            redis::Client::open("redis://127.0.0.1/").expect("test Redis URL should be valid");
+        let tokens = TokenService::new(
+            b"development-only-test-secret-at-least-32-bytes",
+            "coozy-test",
+            "coozy-client-test",
+            900,
+        )
+        .expect("test signing key should be valid");
+        let state = AppState::new(pool, redis, tokens, RateLimitConfig::default(), Vec::new());
+        let app = router(state.clone(), 1024);
+
+        // Headerless /healthz works for Kubernetes/ALB/HAProxy probes and reports version
+        let liveness_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .expect("request should be well-formed"),
+            )
+            .await
+            .expect("router should handle headerless /healthz");
+        assert_eq!(liveness_res.status(), axum::http::StatusCode::OK);
+        let liveness_body = to_bytes(liveness_res.into_body(), 4096).await.unwrap();
+        let liveness_json: serde_json::Value = serde_json::from_slice(&liveness_body).unwrap();
+        assert_eq!(liveness_json["data"]["status"], "ok");
+        assert!(
+            !liveness_json["data"]["version"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+        );
+
+        // Malformed X-Transaction-ID on /healthz is still rejected
+        let malformed_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header("x-transaction-id", "not-a-uuid")
+                    .body(Body::empty())
+                    .expect("request should be well-formed"),
+            )
+            .await
+            .expect("router should reject malformed transaction id");
+        assert_eq!(
+            malformed_res.status(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        // Draining flips /readyz to 503 without needing Redis/DB, while /healthz remains 200
+        state.begin_drain();
+        assert!(state.is_draining());
+        let ready_draining_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .expect("request should be well-formed"),
+            )
+            .await
+            .expect("router should handle headerless /readyz while draining");
+        assert_eq!(
+            ready_draining_res.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            ready_draining_res
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        assert_eq!(
+            ready_draining_res
+                .headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let liveness_still_ok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .expect("request should be well-formed"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(liveness_still_ok.status(), axum::http::StatusCode::OK);
     }
 
     #[tokio::test]
@@ -1359,6 +1535,14 @@ mod tests {
         assert!(
             text.contains("coozy_ws_active_connections"),
             "metrics endpoint must expose WebSocket connection gauge"
+        );
+        assert!(
+            text.contains("coozy_build_info{"),
+            "metrics endpoint must expose build version metadata"
+        );
+        assert!(
+            text.contains("coozy_backend_draining 0"),
+            "metrics endpoint must expose draining state gauge"
         );
 
         let mut headers = axum::http::HeaderMap::new();

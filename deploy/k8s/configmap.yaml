@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coozy-backend-config
+  labels:
+    app.kubernetes.io/name: coozy-backend
+data:
+  COOZY_PROFILE: "default"
+  COOZY__SERVER__HOST: "0.0.0.0"
+  COOZY__SERVER__PORT: "8080"
+  COOZY__SERVER__ENABLE_DOCS: "false"
+  COOZY__SERVER__ENABLE_BACKGROUND_WORKERS: "false"
+  COOZY__SERVER__SHUTDOWN_DRAIN_DELAY_SECONDS: "10"
+  COOZY__SERVER__SHUTDOWN_GRACE_SECONDS: "25"
+  # Restrict to your cluster Ingress/ALB/Gateway proxy CIDRs in production.
+  COOZY__SERVER__TRUSTED_PROXY_CIDRS: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+  COOZY__DATABASE__AUTO_MIGRATE: "false"
+  COOZY__AUTH__JWT_ISSUER: "coozy-backend"
+  COOZY__AUTH__JWT_AUDIENCE: "coozy-flutter"

@@ -1,9 +1,159 @@
-use std::net::IpAddr;
+use std::{collections::HashSet, net::IpAddr};
 
 use config::{Config, Environment, File};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 use validator::ValidateEmail;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_shutdown_drain_delay_seconds() -> u64 {
+    5
+}
+
+fn default_shutdown_grace_seconds() -> u64 {
+    20
+}
+
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        String(String),
+        Vec(Vec<String>),
+    }
+
+    match StringOrVec::deserialize(deserializer)? {
+        StringOrVec::String(raw) => Ok(raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()),
+        StringOrVec::Vec(items) => Ok(items
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IpCidr {
+    V4 { network: u32, mask: u32 },
+    V6 { network: u128, mask: u128 },
+}
+
+impl IpCidr {
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::Invalid(
+                "trusted proxy CIDR entry must not be empty".to_owned(),
+            ));
+        }
+        if let Some((ip_str, prefix_str)) = trimmed.split_once('/') {
+            let ip: IpAddr = ip_str.trim().parse().map_err(|_| {
+                ConfigError::Invalid(format!("invalid IP address in CIDR '{trimmed}'"))
+            })?;
+            let prefix: u32 = prefix_str.trim().parse().map_err(|_| {
+                ConfigError::Invalid(format!("invalid prefix length in CIDR '{trimmed}'"))
+            })?;
+            match ip {
+                IpAddr::V4(v4) => {
+                    if prefix > 32 {
+                        return Err(ConfigError::Invalid(format!(
+                            "IPv4 CIDR prefix must be 0..=32 in '{trimmed}'"
+                        )));
+                    }
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        !0u32 << (32 - prefix)
+                    };
+                    let network = u32::from(v4) & mask;
+                    Ok(Self::V4 { network, mask })
+                }
+                IpAddr::V6(v6) => {
+                    if prefix > 128 {
+                        return Err(ConfigError::Invalid(format!(
+                            "IPv6 CIDR prefix must be 0..=128 in '{trimmed}'"
+                        )));
+                    }
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        !0u128 << (128 - prefix)
+                    };
+                    let network = u128::from(v6) & mask;
+                    Ok(Self::V6 { network, mask })
+                }
+            }
+        } else {
+            let ip: IpAddr = trimmed.parse().map_err(|_| {
+                ConfigError::Invalid(format!("invalid trusted proxy IP/CIDR '{trimmed}'"))
+            })?;
+            Ok(match ip {
+                IpAddr::V4(v4) => Self::V4 {
+                    network: u32::from(v4),
+                    mask: !0u32,
+                },
+                IpAddr::V6(v6) => Self::V6 {
+                    network: u128::from(v6),
+                    mask: !0u128,
+                },
+            })
+        }
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self, ip) {
+            (Self::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & *mask) == *network,
+            (Self::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & *mask) == *network,
+            (Self::V4 { network, mask }, IpAddr::V6(v6)) => v6
+                .to_ipv4_mapped()
+                .is_some_and(|v4| (u32::from(v4) & *mask) == *network),
+            (Self::V6 { network, mask }, IpAddr::V4(v4)) => {
+                (u128::from(v4.to_ipv6_mapped()) & *mask) == *network
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TrustedProxies {
+    exact: HashSet<IpAddr>,
+    cidrs: Vec<IpCidr>,
+}
+
+impl TrustedProxies {
+    pub fn from_ips(ips: impl IntoIterator<Item = IpAddr>) -> Self {
+        Self {
+            exact: ips.into_iter().collect(),
+            cidrs: Vec::new(),
+        }
+    }
+
+    pub fn from_ips_and_cidrs(ips: &[IpAddr], cidrs: &[String]) -> Result<Self, ConfigError> {
+        let mut parsed_cidrs = Vec::with_capacity(cidrs.len());
+        for raw in cidrs {
+            parsed_cidrs.push(IpCidr::parse(raw)?);
+        }
+        Ok(Self {
+            exact: ips.iter().copied().collect(),
+            cidrs: parsed_cidrs,
+        })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        self.exact.contains(&ip) || self.cidrs.iter().any(|cidr| cidr.contains(ip))
+    }
+}
 
 #[derive(Clone, Deserialize)]
 pub struct AppConfig {
@@ -24,9 +174,21 @@ pub struct ServerConfig {
     pub port: u16,
     pub max_request_body_bytes: usize,
     pub trusted_proxy_ips: Vec<IpAddr>,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub trusted_proxy_cidrs: Vec<String>,
     pub worker_threads: usize,
     pub max_in_flight_requests: usize,
     pub request_timeout_seconds: u64,
+    #[serde(default = "default_shutdown_drain_delay_seconds")]
+    pub shutdown_drain_delay_seconds: u64,
+    #[serde(default = "default_shutdown_grace_seconds")]
+    pub shutdown_grace_seconds: u64,
+    #[serde(default = "default_true")]
+    pub enable_background_workers: bool,
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub cache_contract_version: String,
     pub enable_docs: bool,
     pub cors_allowed_origins: Vec<String>,
     pub sync_snapshot_row_limit: i64,
@@ -34,9 +196,37 @@ pub struct ServerConfig {
     pub failure_log_retention_days: u32,
 }
 
+impl ServerConfig {
+    pub fn trusted_proxies(&self) -> Result<TrustedProxies, ConfigError> {
+        TrustedProxies::from_ips_and_cidrs(&self.trusted_proxy_ips, &self.trusted_proxy_cidrs)
+    }
+
+    pub fn effective_cache_contract_version(&self, schema_version: i64) -> String {
+        let trimmed = self.cache_contract_version.trim();
+        if trimmed.is_empty() {
+            format!("{}-s{schema_version}", self.effective_app_version())
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
+    pub fn effective_app_version(&self) -> String {
+        let trimmed = self.app_version.trim();
+        if trimmed.is_empty() {
+            option_env!("COOZY_APP_VERSION")
+                .unwrap_or(env!("CARGO_PKG_VERSION"))
+                .to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub struct DatabaseConfig {
     pub url: String,
+    #[serde(default = "default_true")]
+    pub auto_migrate: bool,
     pub max_connections: u32,
     pub min_connections: u32,
     pub acquire_timeout_seconds: u64,
@@ -204,6 +394,35 @@ impl AppConfig {
             return Err(ConfigError::Invalid(
                 "server.request_timeout_seconds must be at least 1".to_owned(),
             ));
+        }
+        if self.server.shutdown_drain_delay_seconds > 120 {
+            return Err(ConfigError::Invalid(
+                "server.shutdown_drain_delay_seconds must be 0..=120".to_owned(),
+            ));
+        }
+        if !(1..=300).contains(&self.server.shutdown_grace_seconds) {
+            return Err(ConfigError::Invalid(
+                "server.shutdown_grace_seconds must be between 1 and 300".to_owned(),
+            ));
+        }
+        self.server.trusted_proxies()?;
+        for (label, value) in [
+            ("server.app_version", self.server.app_version.trim()),
+            (
+                "server.cache_contract_version",
+                self.server.cache_contract_version.trim(),
+            ),
+        ] {
+            if value.len() > 64
+                || (!value.is_empty()
+                    && !value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "{label} must be <= 64 ASCII characters (letters, digits, '.', '_', '-')"
+                )));
+            }
         }
         if self.server.sync_snapshot_row_limit < 100 {
             return Err(ConfigError::Invalid(
@@ -413,6 +632,11 @@ mod tests {
         assert_eq!(settings.search.fuzzy_min_chars, 3);
         assert_eq!(settings.search.max_query_tokens, 8);
         assert!(settings.server.trusted_proxy_ips.is_empty());
+        assert!(settings.server.trusted_proxy_cidrs.is_empty());
+        assert_eq!(settings.server.shutdown_drain_delay_seconds, 5);
+        assert_eq!(settings.server.shutdown_grace_seconds, 20);
+        assert!(settings.server.enable_background_workers);
+        assert!(settings.database.auto_migrate);
 
         settings.database.url = "postgres://localhost/coozy".to_owned();
         settings.auth.jwt_secret = "a-secure-test-secret-with-at-least-32-bytes".to_owned();
@@ -504,5 +728,48 @@ mod tests {
 
         settings.bootstrap.enabled = false;
         assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn trusted_proxy_cidrs_parse_from_csv_and_validate_ranges() {
+        let env_config = config::Config::builder()
+            .add_source(File::with_name("config/default"))
+            .set_override("database.url", "postgres://localhost/coozy")
+            .unwrap()
+            .set_override(
+                "auth.jwt_secret",
+                "a-secure-test-secret-with-at-least-32-bytes",
+            )
+            .unwrap()
+            .set_override(
+                "server.trusted_proxy_cidrs",
+                "10.0.0.0/8, 172.16.0.0/12, fc00::/7",
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut settings: AppConfig = env_config.try_deserialize().unwrap();
+        assert_eq!(
+            settings.server.trusted_proxy_cidrs,
+            vec!["10.0.0.0/8", "172.16.0.0/12", "fc00::/7"]
+        );
+        assert!(settings.validate().is_ok());
+
+        let matcher = settings.server.trusted_proxies().unwrap();
+        assert!(matcher.contains("10.1.2.3".parse().unwrap()));
+        assert!(matcher.contains("172.20.0.5".parse().unwrap()));
+        assert!(matcher.contains("fd12::1".parse().unwrap()));
+        assert!(!matcher.contains("198.51.100.4".parse().unwrap()));
+
+        settings.server.trusted_proxy_cidrs = vec!["10.0.0.1/33".to_owned()];
+        assert!(settings.validate().is_err());
+
+        settings.server.trusted_proxy_cidrs = vec![];
+        settings.server.shutdown_grace_seconds = 0;
+        assert!(settings.validate().is_err());
+
+        settings.server.shutdown_grace_seconds = 20;
+        settings.server.shutdown_drain_delay_seconds = 121;
+        assert!(settings.validate().is_err());
     }
 }

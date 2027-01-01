@@ -14,7 +14,64 @@ use crate::{
 
 const BOOTSTRAP_ADVISORY_LOCK_KEY: i64 = 0x434f_4f5a_5942_4f4f;
 
-pub async fn run(config: AppConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliCommand {
+    Serve,
+    Migrate,
+    Worker,
+    BootstrapAdmin,
+}
+
+pub fn parse_cli_command(arguments: &[String]) -> Result<CliCommand, String> {
+    match arguments.get(1).map(String::as_str) {
+        None | Some("serve") => Ok(CliCommand::Serve),
+        Some("migrate") => Ok(CliCommand::Migrate),
+        Some("worker") => Ok(CliCommand::Worker),
+        Some("bootstrap-admin") => Ok(CliCommand::BootstrapAdmin),
+        Some(arg) if arg.starts_with('-') => Ok(CliCommand::Serve),
+        Some(other) => Err(format!(
+            "unknown subcommand '{other}'; expected one of: serve, migrate, worker, bootstrap-admin"
+        )),
+    }
+}
+
+async fn ensure_database_prepared(
+    pool: &PgPool,
+    config: &AppConfig,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    if config.database.auto_migrate {
+        database::run_migrations(pool).await?;
+        database::seed_initial_data(pool).await?;
+        if config.bootstrap.enabled {
+            let created =
+                provision_initial_admin(pool, &config.bootstrap, &config.auth, false).await?;
+            if created {
+                tracing::info!(
+                    cafe = %config.bootstrap.cafe_name.trim(),
+                    username = %config.bootstrap.username.trim(),
+                    email = %config.bootstrap.email.trim().to_ascii_lowercase(),
+                    "default administrator account provisioned"
+                );
+            }
+        }
+    } else {
+        let row = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
+            "SELECT MAX(version), COALESCE(MAX(min_compatible_version), 1) FROM schema_migrations",
+        )
+        .fetch_one(pool)
+        .await?;
+        if !database::check_schema_readiness(row.0, row.1, database::CURRENT_SCHEMA_VERSION) {
+            return Err(format!(
+                "database schema is not compatible with binary schema version {}; run `coozy_backend migrate` before starting instances",
+                database::CURRENT_SCHEMA_VERSION
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+pub async fn migrate(config: AppConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
     let pool: PgPool = database::connect(&config.database).await?;
     database::run_migrations(&pool).await?;
     database::seed_initial_data(&pool).await?;
@@ -30,6 +87,59 @@ pub async fn run(config: AppConfig) -> Result<(), Box<dyn Error + Send + Sync>> 
             );
         }
     }
+    pool.close().await;
+    tracing::info!(
+        schema_version = database::CURRENT_SCHEMA_VERSION,
+        "database migration and seed step completed"
+    );
+    Ok(())
+}
+
+pub async fn run_workers(config: AppConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let pool: PgPool = database::connect(&config.database).await?;
+    ensure_database_prepared(&pool, &config).await?;
+    let redis = RedisClient::open(config.redis.url.as_str())?;
+    let tokens = TokenService::new(
+        config.auth.jwt_secret.as_bytes(),
+        config.auth.jwt_issuer.clone(),
+        config.auth.jwt_audience.clone(),
+        config.auth.access_token_ttl_seconds,
+    )?;
+    let passwords = PasswordService::new(
+        config.auth.argon2_memory_kib,
+        config.auth.argon2_iterations,
+        config.auth.max_concurrent_password_hashes,
+    )?;
+    crate::http::cache::configure_contract_version(
+        &config
+            .server
+            .effective_cache_contract_version(database::CURRENT_SCHEMA_VERSION),
+    );
+    let app_state = AppState::from_config(pool.clone(), redis, tokens, passwords, &config);
+    app_state.initialize_rate_limiter().await?;
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let worker_handle = crate::http::workers::spawn_background_workers(app_state, shutdown_rx);
+    tracing::info!("background worker runner started");
+    shutdown_signal().await;
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(config.server.shutdown_grace_seconds.max(1)),
+        worker_handle,
+    )
+    .await;
+    pool.close().await;
+    Ok(())
+}
+
+pub async fn run(config: AppConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let pool: PgPool = database::connect(&config.database).await?;
+    ensure_database_prepared(&pool, &config).await?;
+    crate::http::cache::configure_contract_version(
+        &config
+            .server
+            .effective_cache_contract_version(database::CURRENT_SCHEMA_VERSION),
+    );
     let redis = RedisClient::open(config.redis.url.as_str())?;
     let tokens = TokenService::new(
         config.auth.jwt_secret.as_bytes(),
@@ -43,27 +153,83 @@ pub async fn run(config: AppConfig) -> Result<(), Box<dyn Error + Send + Sync>> 
         config.auth.max_concurrent_password_hashes,
     )?;
 
-    let app_state = AppState::from_config(pool, redis, tokens, passwords, &config);
+    let app_state = AppState::from_config(pool.clone(), redis, tokens, passwords, &config);
     app_state.initialize_rate_limiter().await?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let worker_handle =
-        crate::http::workers::spawn_background_workers(app_state.clone(), shutdown_rx);
-    let app = router(app_state, config.server.max_request_body_bytes);
+    let worker_handle = if config.server.enable_background_workers {
+        Some(crate::http::workers::spawn_background_workers(
+            app_state.clone(),
+            shutdown_rx,
+        ))
+    } else {
+        tracing::info!("background workers disabled on this HTTP instance");
+        None
+    };
+    let app = router(app_state.clone(), config.server.max_request_body_bytes);
 
     let address: SocketAddr = format!("{}:{}", config.server.host, config.server.port).parse()?;
     let listener = TcpListener::bind(address).await?;
-    tracing::info!(%address, "HTTP server listening");
+    tracing::info!(
+        %address,
+        version = app_state.app_version(),
+        schema_version = database::CURRENT_SCHEMA_VERSION,
+        "HTTP server listening"
+    );
 
-    let serve_result = serve(
+    let drain_delay = std::time::Duration::from_secs(config.server.shutdown_drain_delay_seconds);
+    let grace_timeout = std::time::Duration::from_secs(config.server.shutdown_grace_seconds.max(1));
+    let (drain_done_tx, drain_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let drain_state = app_state.clone();
+    let serve_fut = serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await;
+    .with_graceful_shutdown(async move {
+        run_shutdown_drain(&drain_state, drain_delay, shutdown_signal()).await;
+        let _ = drain_done_tx.send(());
+    })
+    .into_future();
+    tokio::pin!(serve_fut);
+
+    let serve_result = tokio::select! {
+        result = &mut serve_fut => result,
+        _ = async {
+            let _ = drain_done_rx.await;
+            tokio::time::sleep(grace_timeout).await;
+        } => {
+            tracing::warn!(
+                grace_seconds = grace_timeout.as_secs(),
+                "HTTP graceful shutdown timed out; forcing worker and pool cleanup"
+            );
+            Ok(())
+        }
+    };
     let _ = shutdown_tx.send(true);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), worker_handle).await;
+    if let Some(handle) = worker_handle {
+        let _ = tokio::time::timeout(grace_timeout, handle).await;
+    }
+    pool.close().await;
     serve_result?;
     Ok(())
+}
+
+pub(crate) async fn run_shutdown_drain<F>(
+    state: &AppState,
+    drain_delay: std::time::Duration,
+    signal: F,
+) where
+    F: std::future::Future<Output = ()>,
+{
+    signal.await;
+    state.begin_drain();
+    if !drain_delay.is_zero() {
+        tracing::info!(
+            drain_delay_seconds = drain_delay.as_secs_f64(),
+            "readiness marked unavailable; draining load balancer traffic before closing listener"
+        );
+        tokio::time::sleep(drain_delay).await;
+    }
+    state.signal_stream_shutdown();
 }
 
 pub async fn bootstrap_admin(config: AppConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -261,4 +427,89 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     tracing::info!("graceful shutdown initiated");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CliCommand, parse_cli_command};
+
+    #[test]
+    fn cli_subcommand_parser_routes_enterprise_modes() {
+        assert_eq!(
+            parse_cli_command(&["coozy_backend".to_owned()]).unwrap(),
+            CliCommand::Serve
+        );
+        assert_eq!(
+            parse_cli_command(&["coozy_backend".to_owned(), "serve".to_owned()]).unwrap(),
+            CliCommand::Serve
+        );
+        assert_eq!(
+            parse_cli_command(&["coozy_backend".to_owned(), "migrate".to_owned()]).unwrap(),
+            CliCommand::Migrate
+        );
+        assert_eq!(
+            parse_cli_command(&["coozy_backend".to_owned(), "worker".to_owned()]).unwrap(),
+            CliCommand::Worker
+        );
+        assert_eq!(
+            parse_cli_command(&["coozy_backend".to_owned(), "bootstrap-admin".to_owned()]).unwrap(),
+            CliCommand::BootstrapAdmin
+        );
+        assert!(parse_cli_command(&["coozy_backend".to_owned(), "bogus".to_owned()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_flips_readiness_before_notifying_streams() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/coozy")
+            .unwrap();
+        let redis = redis::Client::open("redis://127.0.0.1/").unwrap();
+        let tokens = crate::security::TokenService::new(
+            b"development-only-test-secret-at-least-32-bytes",
+            "coozy-test",
+            "coozy-client-test",
+            900,
+        )
+        .unwrap();
+        let state = crate::http::AppState::new(
+            pool,
+            redis,
+            tokens,
+            crate::config::RateLimitConfig::default(),
+            Vec::new(),
+        );
+        let mut stream_rx = state.subscribe_shutdown();
+        let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let state_clone = state.clone();
+        let drain_task = tokio::spawn(async move {
+            super::run_shutdown_drain(
+                &state_clone,
+                std::time::Duration::from_millis(25),
+                async move {
+                    let _ = sig_rx.await;
+                },
+            )
+            .await;
+        });
+
+        assert!(!state.is_draining());
+        let _ = sig_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(
+            state.is_draining(),
+            "/readyz must flip to draining immediately"
+        );
+        assert!(
+            !*stream_rx.borrow(),
+            "streams stay open during pre-stop drain window"
+        );
+
+        drain_task.await.unwrap();
+        assert!(stream_rx.changed().await.is_ok());
+        assert!(
+            *stream_rx.borrow(),
+            "streams receive shutdown after drain delay"
+        );
+    }
 }

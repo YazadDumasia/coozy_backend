@@ -3,9 +3,15 @@ host = "0.0.0.0"
 port = 8080
 max_request_body_bytes = 1048576
 trusted_proxy_ips = []
+trusted_proxy_cidrs = []
 worker_threads = 2
 max_in_flight_requests = 512
 request_timeout_seconds = 30
+shutdown_drain_delay_seconds = 5
+shutdown_grace_seconds = 20
+enable_background_workers = true
+app_version = ""
+cache_contract_version = ""
 enable_docs = false
 cors_allowed_origins = ["http://localhost", "http://localhost:3000", "http://localhost:8080", "http://localhost:8081", "https://localhost"]
 sync_snapshot_row_limit = 5000
@@ -14,6 +20,7 @@ failure_log_retention_days = 30
 
 [database]
 url = ""
+auto_migrate = true
 max_connections = 20
 min_connections = 2
 acquire_timeout_seconds = 5

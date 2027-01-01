@@ -1469,6 +1469,7 @@ CREATE TRIGGER immutable_audit_events
 
 pub(crate) const MIGRATION: Migration = Migration {
     version: 1,
+    min_compatible_version: 1,
     name: "initial_schema",
     sql: SQL,
 };

@@ -40,9 +40,10 @@ fn main() {
 
 async fn run(config: AppConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let arguments = std::env::args().collect::<Vec<_>>();
-    if arguments.get(1).map(String::as_str) == Some("bootstrap-admin") {
-        bootstrap::bootstrap_admin(config).await
-    } else {
-        bootstrap::run(config).await
+    match bootstrap::parse_cli_command(&arguments)? {
+        bootstrap::CliCommand::Serve => bootstrap::run(config).await,
+        bootstrap::CliCommand::Migrate => bootstrap::migrate(config).await,
+        bootstrap::CliCommand::Worker => bootstrap::run_workers(config).await,
+        bootstrap::CliCommand::BootstrapAdmin => bootstrap::bootstrap_admin(config).await,
     }
 }

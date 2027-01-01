@@ -1,3 +1,54 @@
+x-api-base: &api-base
+  mem_limit: ${COOZY_API_MEM_LIMIT:-160m}
+  depends_on:
+    secrets:
+      condition: service_completed_successfully
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  environment: &api-env
+    COOZY_PROFILE: ${COOZY_PROFILE:-low-resource}
+    COOZY__SERVER__HOST: 0.0.0.0
+    COOZY__SERVER__PORT: 8080
+    COOZY__SERVER__ENABLE_DOCS: ${COOZY__SERVER__ENABLE_DOCS:-true}
+    COOZY__SERVER__TRUSTED_PROXY_CIDRS: ${COOZY__SERVER__TRUSTED_PROXY_CIDRS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+    COOZY__SERVER__SHUTDOWN_DRAIN_DELAY_SECONDS: ${COOZY__SERVER__SHUTDOWN_DRAIN_DELAY_SECONDS:-5}
+    COOZY__SERVER__SHUTDOWN_GRACE_SECONDS: ${COOZY__SERVER__SHUTDOWN_GRACE_SECONDS:-25}
+    COOZY__DATABASE__AUTO_MIGRATE: ${COOZY__DATABASE__AUTO_MIGRATE:-true}
+    COOZY_POSTGRES_DB: ${COOZY_POSTGRES_DB:-coozythecafe}
+    COOZY_POSTGRES_PASSWORD: ${COOZY_POSTGRES_PASSWORD:-}
+    COOZY_REDIS_PASSWORD: ${COOZY_REDIS_PASSWORD:-}
+    COOZY__AUTH__JWT_SECRET: ${COOZY__AUTH__JWT_SECRET:-}
+    COOZY__AUTH__JWT_ISSUER: coozy-backend
+    COOZY__AUTH__JWT_AUDIENCE: coozy-flutter
+  healthcheck:
+    test:
+      [
+        "CMD",
+        "wget",
+        "-q",
+        "--spider",
+        "-T", "2",
+        "http://127.0.0.1:8080/readyz",
+      ]
+    interval: 5s
+    timeout: 3s
+    retries: 6
+    start_period: 10s
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=16m
+  volumes:
+    - coozy_secrets:/run/coozy-secrets:ro
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  stop_grace_period: 45s
+  restart: on-failure:5
+
 services:
   secrets:
     image: alpine:3.23
@@ -89,57 +140,56 @@ services:
       start_period: 5s
     restart: on-failure:5
 
-  api:
-    image: coozy-backend:local
-    build: .
-    mem_limit: ${COOZY_API_MEM_LIMIT:-160m}
-    depends_on:
-      secrets:
-        condition: service_completed_successfully
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+  api-blue:
+    <<: *api-base
+    image: coozy-backend:${COOZY_BLUE_TAG:-blue}
+    build:
+      context: .
+      args:
+        COOZY_APP_VERSION: ${COOZY_BLUE_APP_VERSION:-0.1.0}
     environment:
-      COOZY_PROFILE: ${COOZY_PROFILE:-low-resource}
-      COOZY__SERVER__HOST: 0.0.0.0
-      COOZY__SERVER__PORT: 8080
-      COOZY__SERVER__ENABLE_DOCS: ${COOZY__SERVER__ENABLE_DOCS:-true}
-      COOZY_POSTGRES_DB: ${COOZY_POSTGRES_DB:-coozythecafe}
-      COOZY_POSTGRES_PASSWORD: ${COOZY_POSTGRES_PASSWORD:-}
-      COOZY_REDIS_PASSWORD: ${COOZY_REDIS_PASSWORD:-}
-      COOZY__AUTH__JWT_SECRET: ${COOZY__AUTH__JWT_SECRET:-}
-      COOZY__AUTH__JWT_ISSUER: coozy-backend
-      COOZY__AUTH__JWT_AUDIENCE: coozy-flutter
+      <<: *api-env
+      COOZY__SERVER__APP_VERSION: ${COOZY_BLUE_APP_VERSION:-}
+      COOZY__SERVER__CACHE_CONTRACT_VERSION: ${COOZY_BLUE_CACHE_CONTRACT:-}
+
+  api-green:
+    <<: *api-base
+    profiles: ["bluegreen"]
+    image: coozy-backend:${COOZY_GREEN_TAG:-green}
+    build:
+      context: .
+      args:
+        COOZY_APP_VERSION: ${COOZY_GREEN_APP_VERSION:-0.1.0}
+    environment:
+      <<: *api-env
+      COOZY__SERVER__APP_VERSION: ${COOZY_GREEN_APP_VERSION:-}
+      COOZY__SERVER__CACHE_CONTRACT_VERSION: ${COOZY_GREEN_CACHE_CONTRACT:-}
+
+  lb:
+    image: haproxy:3.0-alpine
+    mem_limit: ${COOZY_LB_MEM_LIMIT:-48m}
+    depends_on:
+      api-blue:
+        condition: service_healthy
     ports:
       - "${COOZY_API_BIND_ADDRESS:-127.0.0.1}:${COOZY_API_PORT:-8081}:8080"
+    volumes:
+      - ./deploy/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
     healthcheck:
-      test:
-        [
-          "CMD",
-          "wget",
-          "-q",
-          "--spider",
-          "-T", "2",
-          "--header=X-Transaction-ID: 123e4567-e89b-42d3-a456-426614174000",
-          "http://127.0.0.1:8080/healthz",
-        ]
-      interval: 10s
-      timeout: 3s
+      test: ["CMD", "wget", "-q", "--spider", "-T", "2", "http://127.0.0.1:8404/stats"]
+      interval: 5s
+      timeout: 2s
       retries: 5
-      start_period: 10s
-    init: true
+      start_period: 3s
     read_only: true
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=16m
-    volumes:
-      - coozy_secrets:/run/coozy-secrets:ro
+      - /tmp:rw,noexec,nosuid,size=8m
+      - /var/run:rw,noexec,nosuid,size=4m
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    stop_grace_period: 30s
-    restart: on-failure:5
+    restart: unless-stopped
 
 volumes:
   coozy_postgres:

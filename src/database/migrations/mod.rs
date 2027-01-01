@@ -2,7 +2,7 @@ mod runner;
 mod v001_initial_schema;
 
 pub(crate) use runner::Migration;
-pub use runner::{CURRENT_SCHEMA_VERSION, run_migrations};
+pub use runner::{CURRENT_SCHEMA_VERSION, check_schema_readiness, run_migrations};
 pub(crate) use v001_initial_schema::MIGRATION;
 
 pub(crate) const MIGRATIONS: &[Migration] = &[MIGRATION];
@@ -183,5 +183,14 @@ mod schema_sql_audit_tests {
         assert!(schema["password_reset_tokens"].contains("token_hash"));
         assert!(schema["webhooks"].contains("signing_secret"));
         assert!(schema["webhook_deliveries"].contains("outbox_event_id"));
+    }
+
+    #[test]
+    fn all_registered_expand_migrations_are_rollback_safe() {
+        for migration in MIGRATIONS {
+            super::runner::audit_expand_migration_sql(migration).unwrap_or_else(|err| {
+                panic!("migration {} failed expand audit: {err}", migration.name)
+            });
+        }
     }
 }
