@@ -368,7 +368,31 @@ async fn apply_generic_mutation_inner(
                     ApiError::validation(meta, "name must contain 1 to 150 characters.", "name")
                 })?;
             let is_active = json_bool(&payload, &["isActive", "is_active"]).unwrap_or(true);
-            let position = json_i32(&payload, &["position"]).unwrap_or(0).max(0);
+            let requested_position = json_i32(&payload, &["position"]).map(|v| v.max(0));
+            let existing_position = sqlx::query_scalar::<_, i32>(
+                "SELECT position FROM menu_categories \
+                 WHERE cafe_id = $1 AND is_deleted = FALSE AND (hash_id = $2 OR name = $3) \
+                 ORDER BY (hash_id = $2) DESC LIMIT 1 FOR UPDATE",
+            )
+            .bind(auth.cafe_id)
+            .bind(hash_id)
+            .bind(name)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+            let position = match (existing_position, requested_position) {
+                (_, Some(v)) => v,
+                (Some(existing), None) => existing,
+                (None, None) => {
+                    super::menu::normalize_and_next_category_position(
+                        &mut transaction,
+                        auth.cafe_id,
+                        auth.user_id,
+                        meta,
+                    )
+                    .await?
+                }
+            };
             let updated = sqlx::query(
                 "UPDATE menu_categories SET name = $1, is_active = $2, position = $3, is_deleted = FALSE, updated_by = $4, updated_at = NOW() \
                  WHERE cafe_id = $5 AND hash_id = $6",
@@ -411,16 +435,30 @@ async fn apply_generic_mutation_inner(
             let hash_id = record_hash_id.ok_or_else(|| {
                 ApiError::validation(meta, "recordHashId is required.", "recordHashId")
             })?;
-            sqlx::query(
+            let deleted = sqlx::query(
                 "UPDATE menu_categories SET is_active = FALSE, is_deleted = TRUE, updated_by = $1, updated_at = NOW() \
-                 WHERE cafe_id = $2 AND hash_id = $3",
+                 WHERE cafe_id = $2 AND hash_id = $3 AND is_deleted = FALSE \
+                 RETURNING position",
             )
             .bind(auth.user_id)
             .bind(auth.cafe_id)
             .bind(hash_id)
-            .execute(&mut *transaction)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(|error| ApiError::internal(meta, error))?;
+            if let Some(row) = deleted {
+                let removed_position: i32 = row
+                    .try_get("position")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                super::menu::compact_category_scope_after_removal(
+                    &mut transaction,
+                    auth.cafe_id,
+                    removed_position,
+                    auth.user_id,
+                    meta,
+                )
+                .await?;
+            }
             record_tombstone_tx(&mut transaction, auth.cafe_id, "categories", hash_id, meta)
                 .await?;
         }
@@ -437,10 +475,12 @@ async fn apply_generic_mutation_inner(
                     "items",
                 ));
             }
-            for item in items {
+            for (idx, item) in items.iter().enumerate() {
                 let hash_id = json_uuid(item, &["hashId", "hash_id"])
                     .ok_or_else(|| ApiError::validation(meta, "hashId is required.", "items"))?;
-                let position = json_i32(item, &["position"]).unwrap_or(0).max(0);
+                let position = json_i32(item, &["position"])
+                    .unwrap_or(idx as i32)
+                    .max(0);
                 sqlx::query(
                     "UPDATE menu_categories SET position = $1, updated_by = $2, updated_at = NOW() \
                      WHERE cafe_id = $3 AND hash_id = $4 AND is_deleted = FALSE",
@@ -498,7 +538,67 @@ async fn apply_generic_mutation_inner(
                 ));
             };
             let is_active = json_bool(&payload, &["isActive", "is_active"]).unwrap_or(true);
-            let position = json_i32(&payload, &["position"]).unwrap_or(0).max(0);
+            let requested_position = json_i32(&payload, &["position"]).map(|v| v.max(0));
+            let existing_sub = sqlx::query(
+                "SELECT category_id, position FROM menu_subcategories \
+                 WHERE cafe_id = $1 AND is_deleted = FALSE AND (hash_id = $2 OR (category_id = $3 AND name = $4)) \
+                 ORDER BY (hash_id = $2) DESC LIMIT 1 FOR UPDATE",
+            )
+            .bind(auth.cafe_id)
+            .bind(hash_id)
+            .bind(category_id)
+            .bind(name)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+            let position = if let Some(existing_row) = existing_sub {
+                let existing_cat: i64 = existing_row
+                    .try_get("category_id")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                let existing_pos: i32 = existing_row
+                    .try_get("position")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                if existing_cat != category_id {
+                    super::menu::compact_subcategory_scope_after_removal(
+                        &mut transaction,
+                        auth.cafe_id,
+                        existing_cat,
+                        existing_pos,
+                        auth.user_id,
+                        meta,
+                    )
+                    .await?;
+                    match requested_position {
+                        Some(v) => v,
+                        None => {
+                            super::menu::normalize_and_next_subcategory_position(
+                                &mut transaction,
+                                auth.cafe_id,
+                                category_id,
+                                auth.user_id,
+                                meta,
+                            )
+                            .await?
+                        }
+                    }
+                } else {
+                    requested_position.unwrap_or(existing_pos)
+                }
+            } else {
+                match requested_position {
+                    Some(v) => v,
+                    None => {
+                        super::menu::normalize_and_next_subcategory_position(
+                            &mut transaction,
+                            auth.cafe_id,
+                            category_id,
+                            auth.user_id,
+                            meta,
+                        )
+                        .await?
+                    }
+                }
+            };
             let updated = sqlx::query(
                 "UPDATE menu_subcategories SET name = $1, category_id = $2, is_active = $3, position = $4, is_deleted = FALSE, updated_by = $5, updated_at = NOW() \
                  WHERE cafe_id = $6 AND hash_id = $7",
@@ -543,16 +643,34 @@ async fn apply_generic_mutation_inner(
             let hash_id = record_hash_id.ok_or_else(|| {
                 ApiError::validation(meta, "recordHashId is required.", "recordHashId")
             })?;
-            sqlx::query(
+            let deleted = sqlx::query(
                 "UPDATE menu_subcategories SET is_active = FALSE, is_deleted = TRUE, updated_by = $1, updated_at = NOW() \
-                 WHERE cafe_id = $2 AND hash_id = $3",
+                 WHERE cafe_id = $2 AND hash_id = $3 AND is_deleted = FALSE \
+                 RETURNING category_id, position",
             )
             .bind(auth.user_id)
             .bind(auth.cafe_id)
             .bind(hash_id)
-            .execute(&mut *transaction)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(|error| ApiError::internal(meta, error))?;
+            if let Some(row) = deleted {
+                let category_id: i64 = row
+                    .try_get("category_id")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                let removed_position: i32 = row
+                    .try_get("position")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                super::menu::compact_subcategory_scope_after_removal(
+                    &mut transaction,
+                    auth.cafe_id,
+                    category_id,
+                    removed_position,
+                    auth.user_id,
+                    meta,
+                )
+                .await?;
+            }
             record_tombstone_tx(
                 &mut transaction,
                 auth.cafe_id,
@@ -561,6 +679,38 @@ async fn apply_generic_mutation_inner(
                 meta,
             )
             .await?;
+        }
+        ("subcategories", "REORDER") => {
+            require_sync_permission(auth, "menu:write", meta)?;
+            let items = payload
+                .get("items")
+                .and_then(Value::as_array)
+                .ok_or_else(|| ApiError::validation(meta, "items are required.", "items"))?;
+            if items.len() > 1_000 {
+                return Err(ApiError::validation(
+                    meta,
+                    "Reorder payload exceeds 1000 items.",
+                    "items",
+                ));
+            }
+            for (idx, item) in items.iter().enumerate() {
+                let hash_id = json_uuid(item, &["hashId", "hash_id"])
+                    .ok_or_else(|| ApiError::validation(meta, "hashId is required.", "items"))?;
+                let position = json_i32(item, &["position"])
+                    .unwrap_or(idx as i32)
+                    .max(0);
+                sqlx::query(
+                    "UPDATE menu_subcategories SET position = $1, updated_by = $2, updated_at = NOW() \
+                     WHERE cafe_id = $3 AND hash_id = $4 AND is_deleted = FALSE",
+                )
+                .bind(position)
+                .bind(auth.user_id)
+                .bind(auth.cafe_id)
+                .bind(hash_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| ApiError::internal(meta, error))?;
+            }
         }
         ("menu_items", "CREATE" | "UPDATE") => {
             require_sync_permission(auth, "menu:write", meta)?;
@@ -604,9 +754,8 @@ async fn apply_generic_mutation_inner(
                 json_bool(&payload, &["isTodayAvailable", "is_today_available"]).unwrap_or(true);
             let is_simple_variation =
                 json_bool(&payload, &["isSimpleVariation", "is_simple_variation"]).unwrap_or(true);
-            let sort_order = json_i32(&payload, &["sortOrderIndex", "sort_order_index"])
-                .unwrap_or(0)
-                .max(0);
+            let requested_sort_order =
+                json_i32(&payload, &["sortOrderIndex", "sort_order_index"]).map(|v| v.max(0));
             let category_id = if let Some(h) =
                 json_uuid(&payload, &["categoryHashId", "category_hash_id"])
             {
@@ -624,7 +773,11 @@ async fn apply_generic_mutation_inner(
                     .or_else(|| payload.get("category_id"))
                     .and_then(Value::as_i64)
             };
-            let subcategory_id = if let Some(h) =
+            let clear_subcategory =
+                json_bool(&payload, &["clearSubcategory", "clear_subcategory"]).unwrap_or(false);
+            let subcategory_id = if clear_subcategory {
+                None
+            } else if let Some(h) =
                 json_uuid(&payload, &["subcategoryHashId", "subcategory_hash_id"])
             {
                 sqlx::query_scalar::<_, i64>(
@@ -641,6 +794,75 @@ async fn apply_generic_mutation_inner(
                     .or_else(|| payload.get("subcategory_id"))
                     .and_then(Value::as_i64)
             };
+            let existing_item = sqlx::query(
+                "SELECT category_id, subcategory_id, sort_order_index \
+                 FROM menu_items WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE FOR UPDATE",
+            )
+            .bind(hash_id)
+            .bind(auth.cafe_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+            let sort_order = if let Some(existing_row) = existing_item {
+                let existing_cat: Option<i64> = existing_row
+                    .try_get("category_id")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                let existing_sub: Option<i64> = existing_row
+                    .try_get("subcategory_id")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                let existing_sort: i32 = existing_row
+                    .try_get("sort_order_index")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                let effective_cat = category_id.or(existing_cat);
+                let effective_sub = if clear_subcategory {
+                    None
+                } else {
+                    subcategory_id.or(existing_sub)
+                };
+                if effective_cat != existing_cat || effective_sub != existing_sub {
+                    super::menu::compact_menu_item_scope_after_removal(
+                        &mut transaction,
+                        auth.cafe_id,
+                        existing_cat,
+                        existing_sub,
+                        existing_sort,
+                        auth.user_id,
+                        meta,
+                    )
+                    .await?;
+                    match requested_sort_order {
+                        Some(v) => v,
+                        None => {
+                            super::menu::normalize_and_next_menu_item_sort_order(
+                                &mut transaction,
+                                auth.cafe_id,
+                                effective_cat,
+                                effective_sub,
+                                auth.user_id,
+                                meta,
+                            )
+                            .await?
+                        }
+                    }
+                } else {
+                    requested_sort_order.unwrap_or(existing_sort)
+                }
+            } else {
+                match requested_sort_order {
+                    Some(v) => v,
+                    None => {
+                        super::menu::normalize_and_next_menu_item_sort_order(
+                            &mut transaction,
+                            auth.cafe_id,
+                            category_id,
+                            subcategory_id,
+                            auth.user_id,
+                            meta,
+                        )
+                        .await?
+                    }
+                }
+            };
             sqlx::query(
                 r#"
                 INSERT INTO menu_items
@@ -656,7 +878,10 @@ async fn apply_generic_mutation_inner(
                               duration = EXCLUDED.duration,
                               duration_seconds = EXCLUDED.duration_seconds,
                               category_id = COALESCE(EXCLUDED.category_id, menu_items.category_id),
-                              subcategory_id = COALESCE(EXCLUDED.subcategory_id, menu_items.subcategory_id),
+                              subcategory_id = CASE
+                                  WHEN $19 THEN NULL
+                                  ELSE COALESCE(EXCLUDED.subcategory_id, menu_items.subcategory_id)
+                              END,
                               is_today_available = EXCLUDED.is_today_available,
                               is_simple_variation = EXCLUDED.is_simple_variation,
                               cost_price = EXCLUDED.cost_price,
@@ -688,6 +913,7 @@ async fn apply_generic_mutation_inner(
             .bind(purchase_unit)
             .bind(sort_order)
             .bind(auth.user_id)
+            .bind(clear_subcategory)
             .execute(&mut *transaction)
             .await
             .map_err(|error| ApiError::internal(meta, error))?;
@@ -697,18 +923,72 @@ async fn apply_generic_mutation_inner(
             let hash_id = record_hash_id.ok_or_else(|| {
                 ApiError::validation(meta, "recordHashId is required.", "recordHashId")
             })?;
-            sqlx::query(
+            let deleted = sqlx::query(
                 "UPDATE menu_items SET is_deleted = TRUE, is_today_available = FALSE, updated_by = $1, updated_at = NOW() \
-                 WHERE cafe_id = $2 AND hash_id = $3",
+                 WHERE cafe_id = $2 AND hash_id = $3 AND is_deleted = FALSE \
+                 RETURNING category_id, subcategory_id, sort_order_index",
             )
             .bind(auth.user_id)
             .bind(auth.cafe_id)
             .bind(hash_id)
-            .execute(&mut *transaction)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(|error| ApiError::internal(meta, error))?;
+            if let Some(row) = deleted {
+                let category_id: Option<i64> = row
+                    .try_get("category_id")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                let subcategory_id: Option<i64> = row
+                    .try_get("subcategory_id")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                let removed_sort_order: i32 = row
+                    .try_get("sort_order_index")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                super::menu::compact_menu_item_scope_after_removal(
+                    &mut transaction,
+                    auth.cafe_id,
+                    category_id,
+                    subcategory_id,
+                    removed_sort_order,
+                    auth.user_id,
+                    meta,
+                )
+                .await?;
+            }
             record_tombstone_tx(&mut transaction, auth.cafe_id, "menu_items", hash_id, meta)
                 .await?;
+        }
+        ("menu_items", "REORDER") => {
+            require_sync_permission(auth, "menu:write", meta)?;
+            let items = payload
+                .get("items")
+                .and_then(Value::as_array)
+                .ok_or_else(|| ApiError::validation(meta, "items are required.", "items"))?;
+            if items.len() > 1_000 {
+                return Err(ApiError::validation(
+                    meta,
+                    "Reorder payload exceeds 1000 items.",
+                    "items",
+                ));
+            }
+            for (idx, item) in items.iter().enumerate() {
+                let hash_id = json_uuid(item, &["hashId", "hash_id"])
+                    .ok_or_else(|| ApiError::validation(meta, "hashId is required.", "items"))?;
+                let sort_order = json_i32(item, &["sortOrderIndex", "sort_order_index"])
+                    .unwrap_or(idx as i32)
+                    .max(0);
+                sqlx::query(
+                    "UPDATE menu_items SET sort_order_index = $1, updated_by = $2, updated_at = NOW() \
+                     WHERE cafe_id = $3 AND hash_id = $4 AND is_deleted = FALSE",
+                )
+                .bind(sort_order)
+                .bind(auth.user_id)
+                .bind(auth.cafe_id)
+                .bind(hash_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| ApiError::internal(meta, error))?;
+            }
         }
         ("menu_item_variations", "CREATE" | "UPDATE") => {
             require_sync_permission(auth, "menu:write", meta)?;
@@ -773,9 +1053,65 @@ async fn apply_generic_mutation_inner(
                 .max(Decimal::ZERO);
             let is_today_available =
                 json_bool(&payload, &["isTodayAvailable", "is_today_available"]).unwrap_or(true);
-            let sort_order = json_i32(&payload, &["sortOrderIndex", "sort_order_index"])
-                .unwrap_or(0)
-                .max(0);
+            let requested_sort_order =
+                json_i32(&payload, &["sortOrderIndex", "sort_order_index"]).map(|v| v.max(0));
+            let existing_var = sqlx::query(
+                "SELECT menu_item_id, sort_order_index \
+                 FROM menu_item_variations WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE FOR UPDATE",
+            )
+            .bind(hash_id)
+            .bind(auth.cafe_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+            let sort_order = if let Some(existing_row) = existing_var {
+                let existing_menu_item_id: i64 = existing_row
+                    .try_get("menu_item_id")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                let existing_sort: i32 = existing_row
+                    .try_get("sort_order_index")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                if existing_menu_item_id != menu_item_id {
+                    super::menu_extras::compact_variation_scope_after_removal(
+                        &mut transaction,
+                        auth.cafe_id,
+                        existing_menu_item_id,
+                        existing_sort,
+                        auth.user_id,
+                        meta,
+                    )
+                    .await?;
+                    match requested_sort_order {
+                        Some(v) => v,
+                        None => {
+                            super::menu_extras::normalize_and_next_variation_sort_order(
+                                &mut transaction,
+                                auth.cafe_id,
+                                menu_item_id,
+                                auth.user_id,
+                                meta,
+                            )
+                            .await?
+                        }
+                    }
+                } else {
+                    requested_sort_order.unwrap_or(existing_sort)
+                }
+            } else {
+                match requested_sort_order {
+                    Some(v) => v,
+                    None => {
+                        super::menu_extras::normalize_and_next_variation_sort_order(
+                            &mut transaction,
+                            auth.cafe_id,
+                            menu_item_id,
+                            auth.user_id,
+                            meta,
+                        )
+                        .await?
+                    }
+                }
+            };
             let duration = json_i32(&payload, &["duration"]).unwrap_or(15).max(0);
             let duration_seconds = json_i32(&payload, &["durationSeconds", "duration_seconds"])
                 .map(|s| s.clamp(0, 59));
@@ -787,7 +1123,8 @@ async fn apply_generic_mutation_inner(
                      sort_order_index, duration, duration_seconds, is_deleted, created_by, updated_by)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, FALSE, $14, $14)
                 ON CONFLICT (hash_id)
-                DO UPDATE SET name = EXCLUDED.name,
+                DO UPDATE SET menu_item_id = EXCLUDED.menu_item_id,
+                              name = EXCLUDED.name,
                               quantity = EXCLUDED.quantity,
                               purchase_unit = EXCLUDED.purchase_unit,
                               is_today_available = EXCLUDED.is_today_available,
@@ -819,22 +1156,56 @@ async fn apply_generic_mutation_inner(
             .execute(&mut *transaction)
             .await
             .map_err(|error| ApiError::internal(meta, error))?;
+            super::menu_extras::sync_item_simple_variation_flag(
+                &mut transaction,
+                auth.cafe_id,
+                menu_item_id,
+                auth.user_id,
+                meta,
+            )
+            .await?;
         }
         ("menu_item_variations", "DELETE") => {
             require_sync_permission(auth, "menu:write", meta)?;
             let hash_id = record_hash_id.ok_or_else(|| {
                 ApiError::validation(meta, "recordHashId is required.", "recordHashId")
             })?;
-            sqlx::query(
+            let deleted = sqlx::query(
                 "UPDATE menu_item_variations SET is_deleted = TRUE, is_today_available = FALSE, updated_by = $1, updated_at = NOW() \
-                 WHERE cafe_id = $2 AND hash_id = $3",
+                 WHERE cafe_id = $2 AND hash_id = $3 AND is_deleted = FALSE \
+                 RETURNING menu_item_id, sort_order_index",
             )
             .bind(auth.user_id)
             .bind(auth.cafe_id)
             .bind(hash_id)
-            .execute(&mut *transaction)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(|error| ApiError::internal(meta, error))?;
+            if let Some(row) = deleted {
+                let menu_item_row_id: i64 = row
+                    .try_get("menu_item_id")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                let removed_sort_order: i32 = row
+                    .try_get("sort_order_index")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                super::menu_extras::compact_variation_scope_after_removal(
+                    &mut transaction,
+                    auth.cafe_id,
+                    menu_item_row_id,
+                    removed_sort_order,
+                    auth.user_id,
+                    meta,
+                )
+                .await?;
+                super::menu_extras::sync_item_simple_variation_flag(
+                    &mut transaction,
+                    auth.cafe_id,
+                    menu_item_row_id,
+                    auth.user_id,
+                    meta,
+                )
+                .await?;
+            }
             record_tombstone_tx(
                 &mut transaction,
                 auth.cafe_id,
@@ -843,6 +1214,38 @@ async fn apply_generic_mutation_inner(
                 meta,
             )
             .await?;
+        }
+        ("menu_item_variations", "REORDER") => {
+            require_sync_permission(auth, "menu:write", meta)?;
+            let items = payload
+                .get("items")
+                .and_then(Value::as_array)
+                .ok_or_else(|| ApiError::validation(meta, "items are required.", "items"))?;
+            if items.len() > 1_000 {
+                return Err(ApiError::validation(
+                    meta,
+                    "Reorder payload exceeds 1000 items.",
+                    "items",
+                ));
+            }
+            for (idx, item) in items.iter().enumerate() {
+                let hash_id = json_uuid(item, &["hashId", "hash_id"])
+                    .ok_or_else(|| ApiError::validation(meta, "hashId is required.", "items"))?;
+                let sort_order = json_i32(item, &["sortOrderIndex", "sort_order_index"])
+                    .unwrap_or(idx as i32)
+                    .max(0);
+                sqlx::query(
+                    "UPDATE menu_item_variations SET sort_order_index = $1, updated_by = $2, updated_at = NOW() \
+                     WHERE cafe_id = $3 AND hash_id = $4 AND is_deleted = FALSE",
+                )
+                .bind(sort_order)
+                .bind(auth.user_id)
+                .bind(auth.cafe_id)
+                .bind(hash_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| ApiError::internal(meta, error))?;
+            }
         }
         ("table_info", "CREATE" | "UPDATE") => {
             require_sync_permission(auth, "tables:write", meta)?;
@@ -862,9 +1265,33 @@ async fn apply_generic_mutation_inner(
                 json_str(&payload, &["tableLabel", "table_label"]).filter(|v| v.len() <= 100);
             let color =
                 json_str(&payload, &["colorValue", "color_value"]).filter(|v| v.len() <= 20);
-            let position = json_i32(&payload, &["sortOrderIndex", "sort_order_index"])
-                .unwrap_or(0)
-                .max(0);
+            let requested_position =
+                json_i32(&payload, &["sortOrderIndex", "sort_order_index", "position"])
+                    .map(|v| v.max(0));
+            let existing_position = sqlx::query_scalar::<_, i32>(
+                "SELECT sort_order_index FROM table_info \
+                 WHERE cafe_id = $1 AND (hash_id = $2 OR table_no = $3) \
+                 ORDER BY (hash_id = $2) DESC LIMIT 1 FOR UPDATE",
+            )
+            .bind(auth.cafe_id)
+            .bind(hash_id)
+            .bind(table_no)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+            let position = match (existing_position, requested_position) {
+                (_, Some(v)) => v,
+                (Some(existing), None) => existing,
+                (None, None) => {
+                    super::tables::normalize_and_next_table_sort_order(
+                        &mut transaction,
+                        auth.cafe_id,
+                        auth.user_id,
+                        meta,
+                    )
+                    .await?
+                }
+            };
             let chairs = json_i32(&payload, &["nosOfChairs", "nos_of_chairs"])
                 .unwrap_or(2)
                 .max(1);
@@ -903,18 +1330,64 @@ async fn apply_generic_mutation_inner(
             let hash_id = record_hash_id.ok_or_else(|| {
                 ApiError::validation(meta, "recordHashId is required.", "recordHashId")
             })?;
-            sqlx::query(
+            let deleted = sqlx::query(
                 "UPDATE table_info SET is_active = FALSE, updated_by = $1, updated_at = NOW() \
-                 WHERE cafe_id = $2 AND hash_id = $3",
+                 WHERE cafe_id = $2 AND hash_id = $3 \
+                 RETURNING sort_order_index",
             )
             .bind(auth.user_id)
             .bind(auth.cafe_id)
             .bind(hash_id)
-            .execute(&mut *transaction)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(|error| ApiError::internal(meta, error))?;
+            if let Some(row) = deleted {
+                let removed_sort_order: i32 = row
+                    .try_get("sort_order_index")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                super::tables::compact_table_scope_after_removal(
+                    &mut transaction,
+                    auth.cafe_id,
+                    removed_sort_order,
+                    auth.user_id,
+                    meta,
+                )
+                .await?;
+            }
             record_tombstone_tx(&mut transaction, auth.cafe_id, "table_info", hash_id, meta)
                 .await?;
+        }
+        ("table_info", "REORDER") => {
+            require_sync_permission(auth, "tables:write", meta)?;
+            let items = payload
+                .get("items")
+                .and_then(Value::as_array)
+                .ok_or_else(|| ApiError::validation(meta, "items are required.", "items"))?;
+            if items.len() > 1_000 {
+                return Err(ApiError::validation(
+                    meta,
+                    "Reorder payload exceeds 1000 items.",
+                    "items",
+                ));
+            }
+            for (idx, item) in items.iter().enumerate() {
+                let hash_id = json_uuid(item, &["hashId", "hash_id"])
+                    .ok_or_else(|| ApiError::validation(meta, "hashId is required.", "items"))?;
+                let sort_order = json_i32(item, &["sortOrderIndex", "sort_order_index"])
+                    .unwrap_or(idx as i32)
+                    .max(0);
+                sqlx::query(
+                    "UPDATE table_info SET sort_order_index = $1, updated_by = $2, updated_at = NOW() \
+                     WHERE cafe_id = $3 AND hash_id = $4",
+                )
+                .bind(sort_order)
+                .bind(auth.user_id)
+                .bind(auth.cafe_id)
+                .bind(hash_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| ApiError::internal(meta, error))?;
+            }
         }
         ("customers", "CREATE" | "UPDATE") => {
             require_sync_permission(auth, "customers:write", meta)?;
@@ -1240,9 +1713,29 @@ async fn apply_generic_mutation_inner(
                 .unwrap_or(Decimal::ZERO)
                 .max(Decimal::ZERO);
             let is_active = json_bool(&payload, &["isActive", "is_active"]).unwrap_or(true);
-            let sort = json_i32(&payload, &["sortOrderIndex", "sort_order_index"])
-                .unwrap_or(0)
-                .max(0);
+            let requested_sort =
+                json_i32(&payload, &["sortOrderIndex", "sort_order_index"]).map(|v| v.max(0));
+            let existing_sort = sqlx::query_scalar::<_, i32>(
+                "SELECT sort_order_index FROM combos WHERE cafe_id = $1 AND hash_id = $2 AND is_deleted = FALSE FOR UPDATE",
+            )
+            .bind(auth.cafe_id)
+            .bind(hash_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?;
+            let sort = match (existing_sort, requested_sort) {
+                (_, Some(v)) => v,
+                (Some(existing), None) => existing,
+                (None, None) => {
+                    super::menu_extras::normalize_and_next_combo_sort_order(
+                        &mut transaction,
+                        auth.cafe_id,
+                        auth.user_id,
+                        meta,
+                    )
+                    .await?
+                }
+            };
             sqlx::query(
                 r#"
                 INSERT INTO combos
@@ -1281,16 +1774,63 @@ async fn apply_generic_mutation_inner(
             let hash_id = record_hash_id.ok_or_else(|| {
                 ApiError::validation(meta, "recordHashId is required.", "recordHashId")
             })?;
-            sqlx::query(
-                "UPDATE combos SET is_deleted = TRUE, is_active = FALSE, modification_date = NOW(), updated_by = $1 WHERE cafe_id = $2 AND hash_id = $3",
+            let deleted = sqlx::query(
+                "UPDATE combos SET is_deleted = TRUE, is_active = FALSE, modification_date = NOW(), updated_by = $1 \
+                 WHERE cafe_id = $2 AND hash_id = $3 AND is_deleted = FALSE \
+                 RETURNING sort_order_index",
             )
             .bind(auth.user_id)
             .bind(auth.cafe_id)
             .bind(hash_id)
-            .execute(&mut *transaction)
+            .fetch_optional(&mut *transaction)
             .await
             .map_err(|error| ApiError::internal(meta, error))?;
+            if let Some(row) = deleted {
+                let removed_sort_order: i32 = row
+                    .try_get("sort_order_index")
+                    .map_err(|error| ApiError::internal(meta, error))?;
+                super::menu_extras::compact_combo_scope_after_removal(
+                    &mut transaction,
+                    auth.cafe_id,
+                    removed_sort_order,
+                    auth.user_id,
+                    meta,
+                )
+                .await?;
+            }
             record_tombstone_tx(&mut transaction, auth.cafe_id, "combos", hash_id, meta).await?;
+        }
+        ("combos", "REORDER") => {
+            require_sync_permission(auth, "menu:write", meta)?;
+            let items = payload
+                .get("items")
+                .and_then(Value::as_array)
+                .ok_or_else(|| ApiError::validation(meta, "items are required.", "items"))?;
+            if items.len() > 1_000 {
+                return Err(ApiError::validation(
+                    meta,
+                    "Reorder payload exceeds 1000 items.",
+                    "items",
+                ));
+            }
+            for (idx, item) in items.iter().enumerate() {
+                let hash_id = json_uuid(item, &["hashId", "hash_id"])
+                    .ok_or_else(|| ApiError::validation(meta, "hashId is required.", "items"))?;
+                let sort_order = json_i32(item, &["sortOrderIndex", "sort_order_index"])
+                    .unwrap_or(idx as i32)
+                    .max(0);
+                sqlx::query(
+                    "UPDATE combos SET sort_order_index = $1, updated_by = $2, modification_date = NOW() \
+                     WHERE cafe_id = $3 AND hash_id = $4 AND is_deleted = FALSE",
+                )
+                .bind(sort_order)
+                .bind(auth.user_id)
+                .bind(auth.cafe_id)
+                .bind(hash_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|error| ApiError::internal(meta, error))?;
+            }
         }
         ("taxes", "CREATE" | "UPDATE") => {
             require_sync_permission(auth, "settings:write", meta)?;
@@ -4229,5 +4769,41 @@ mod sync_hardening_tests {
             .as_deref(),
             Some("1")
         );
+    }
+
+    #[test]
+    fn deserializes_subcategory_and_combo_reorder_sync_contracts() {
+        let sub_reorder: crate::http::sync::BatchMutationsRequest =
+            serde_json::from_value(serde_json::json!({
+            "cafeId": "coozy_cafe_main",
+            "deviceId": "pos_terminal_01",
+            "batchId": "batch_sub_reorder",
+            "clientTimestamp": "2026-01-01T12:00:00Z",
+            "mutations": [{
+                "mutationId": 101,
+                "entityType": "subcategories",
+                "operation": "REORDER",
+                "createdAt": "2026-01-01T11:59:00Z",
+                "payload": {
+                    "items": [
+                        { "hashId": Uuid::new_v4(), "position": 0 },
+                        { "hashId": Uuid::new_v4(), "position": 1 }
+                    ]
+                }
+            }, {
+                "mutationId": 102,
+                "entityType": "combos",
+                "operation": "REORDER",
+                "createdAt": "2026-01-01T11:59:01Z",
+                "payload": {
+                    "items": [
+                        { "hashId": Uuid::new_v4(), "sortOrderIndex": 0 },
+                        { "hashId": Uuid::new_v4(), "sortOrderIndex": 1 }
+                    ]
+                }
+            }]
+        }))
+        .expect("subcategory and combo REORDER sync contract should deserialize");
+        assert_eq!(sub_reorder.mutations.len(), 2);
     }
 }

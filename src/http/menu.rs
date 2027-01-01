@@ -52,10 +52,21 @@ struct ReorderCategoriesRequest {
 
 #[derive(Debug, Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
+struct ReorderSubcategoriesRequest {
+    #[validate(length(min = 1, max = 500))]
+    subcategory_ids: Vec<Uuid>,
+    category_hash_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, Validate)]
+#[serde(deny_unknown_fields)]
 struct ReorderMenuItemsRequest {
     #[validate(length(min = 1, max = 500))]
     item_ids: Vec<Uuid>,
     category_hash_id: Option<Uuid>,
+    subcategory_hash_id: Option<Uuid>,
+    #[serde(default)]
+    uncategorized_only: bool,
 }
 
 #[derive(Debug, Deserialize, Validate)]
@@ -81,6 +92,7 @@ struct MenuItemRequest {
     purchase_unit: Option<String>,
     is_today_available: Option<bool>,
     is_simple_variation: Option<bool>,
+    sort_order_index: Option<i32>,
 }
 
 #[derive(Debug, Deserialize, Validate)]
@@ -143,6 +155,8 @@ struct MenuItemsQuery {
     search: Option<String>,
     category_id: Option<String>,
     category_hash_id: Option<Uuid>,
+    subcategory_hash_id: Option<Uuid>,
+    uncategorized_only: Option<bool>,
     is_available: Option<bool>,
     page: Option<i64>,
     limit: Option<i64>,
@@ -197,6 +211,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
                 .delete(delete_subcategory),
         )
         .route("/api/v1/menu/categories/reorder", put(reorder_categories))
+        .route(
+            "/api/v1/menu/subcategories/reorder",
+            put(reorder_subcategories),
+        )
         .route("/api/v1/menu/items", get(list_items).post(create_item))
         .route(
             "/api/v1/menu/items/{item_id}",
@@ -381,15 +399,10 @@ async fn create_category(
                 "position",
             ));
         }
-        None => sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(MAX(position), -1)::BIGINT + 1 \
-             FROM menu_categories WHERE cafe_id = $1",
-        )
-        .bind(auth.cafe_id)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(|error| ApiError::internal(meta, error))?
-        .clamp(0, i32::MAX as i64) as i32,
+        None => {
+            normalize_and_next_category_position(&mut transaction, auth.cafe_id, auth.user_id, meta)
+                .await?
+        }
     };
     let row = sqlx::query(
         r#"
@@ -510,19 +523,29 @@ async fn delete_category(
         .begin()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
-    let res = sqlx::query(
+    let deleted = sqlx::query(
         "UPDATE menu_categories SET is_deleted = TRUE, is_active = FALSE, updated_by = $1, updated_at = NOW() \
-         WHERE hash_id = $2 AND cafe_id = $3 AND is_deleted = FALSE",
+         WHERE hash_id = $2 AND cafe_id = $3 AND is_deleted = FALSE \
+         RETURNING position",
     )
     .bind(auth.user_id)
     .bind(category_id)
     .bind(auth.cafe_id)
-    .execute(&mut *transaction)
+    .fetch_optional(&mut *transaction)
     .await
-    .map_err(|error| ApiError::internal(meta, error))?;
-    if res.rows_affected() == 0 {
-        return Err(ApiError::not_found(meta));
-    }
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    let removed_position: i32 = deleted
+        .try_get("position")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    compact_category_scope_after_removal(
+        &mut transaction,
+        auth.cafe_id,
+        removed_position,
+        auth.user_id,
+        meta,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO sync_tombstones (cafe_id, entity_type, record_hash_id) \
          VALUES ($1, 'categories', $2) \
@@ -612,6 +635,23 @@ async fn update_subcategory(
         .begin()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    let existing = sqlx::query(
+        "SELECT category_id, position FROM menu_subcategories \
+         WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE FOR UPDATE",
+    )
+    .bind(subcategory_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    let existing_category_id: i64 = existing
+        .try_get("category_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let existing_position: i32 = existing
+        .try_get("position")
+        .map_err(|error| ApiError::internal(meta, error))?;
+
     let category_id = resolve_category(
         &mut transaction,
         auth.cafe_id,
@@ -622,13 +662,39 @@ async fn update_subcategory(
     .ok_or_else(|| {
         ApiError::validation(meta, "category_hash_id is not valid.", "category_hash_id")
     })?;
+    let next_position = if category_id != existing_category_id {
+        compact_subcategory_scope_after_removal(
+            &mut transaction,
+            auth.cafe_id,
+            existing_category_id,
+            existing_position,
+            auth.user_id,
+            meta,
+        )
+        .await?;
+        match request.position {
+            Some(v) => v,
+            None => {
+                normalize_and_next_subcategory_position(
+                    &mut transaction,
+                    auth.cafe_id,
+                    category_id,
+                    auth.user_id,
+                    meta,
+                )
+                .await?
+            }
+        }
+    } else {
+        request.position.unwrap_or(existing_position)
+    };
     let row = sqlx::query(
         r#"
         WITH updated AS (
             UPDATE menu_subcategories
             SET name = $1,
                 category_id = $2,
-                position = COALESCE($3, position),
+                position = $3,
                 updated_by = $4,
                 updated_at = NOW()
             WHERE hash_id = $5 AND cafe_id = $6 AND is_deleted = FALSE
@@ -642,7 +708,7 @@ async fn update_subcategory(
     )
     .bind(request.name.trim())
     .bind(category_id)
-    .bind(request.position)
+    .bind(next_position)
     .bind(auth.user_id)
     .bind(subcategory_id)
     .bind(auth.cafe_id)
@@ -686,19 +752,33 @@ async fn delete_subcategory(
         .begin()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
-    let res = sqlx::query(
+    let deleted = sqlx::query(
         "UPDATE menu_subcategories SET is_deleted = TRUE, is_active = FALSE, updated_by = $1, updated_at = NOW() \
-         WHERE hash_id = $2 AND cafe_id = $3 AND is_deleted = FALSE",
+         WHERE hash_id = $2 AND cafe_id = $3 AND is_deleted = FALSE \
+         RETURNING category_id, position",
     )
     .bind(auth.user_id)
     .bind(subcategory_id)
     .bind(auth.cafe_id)
-    .execute(&mut *transaction)
+    .fetch_optional(&mut *transaction)
     .await
-    .map_err(|error| ApiError::internal(meta, error))?;
-    if res.rows_affected() == 0 {
-        return Err(ApiError::not_found(meta));
-    }
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    let deleted_category_id: i64 = deleted
+        .try_get("category_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let removed_position: i32 = deleted
+        .try_get("position")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    compact_subcategory_scope_after_removal(
+        &mut transaction,
+        auth.cafe_id,
+        deleted_category_id,
+        removed_position,
+        auth.user_id,
+        meta,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO sync_tombstones (cafe_id, entity_type, record_hash_id) \
          VALUES ($1, 'menu_subcategories', $2) \
@@ -771,16 +851,16 @@ async fn create_subcategory(
                 "position",
             ));
         }
-        None => sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(MAX(position), -1)::BIGINT + 1 \
-             FROM menu_subcategories WHERE cafe_id = $1 AND category_id = $2",
-        )
-        .bind(auth.cafe_id)
-        .bind(category_id)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(|error| ApiError::internal(meta, error))?
-        .clamp(0, i32::MAX as i64) as i32,
+        None => {
+            normalize_and_next_subcategory_position(
+                &mut transaction,
+                auth.cafe_id,
+                category_id,
+                auth.user_id,
+                meta,
+            )
+            .await?
+        }
     };
     let row = sqlx::query(
         r#"
@@ -863,6 +943,7 @@ async fn reorder_categories(
         FROM requested
         WHERE category.hash_id = requested.hash_id
           AND category.cafe_id = $3
+          AND category.is_deleted = FALSE
         "#,
     )
     .bind(&request.category_ids)
@@ -897,6 +978,90 @@ async fn reorder_categories(
     ))
 }
 
+async fn reorder_subcategories(
+    State(state): State<AppState>,
+    Extension(meta): Extension<RequestMeta>,
+    Extension(auth): Extension<AuthContext>,
+    Json(request): Json<ReorderSubcategoriesRequest>,
+) -> Result<Response, ApiError> {
+    require_write(&auth, meta)?;
+    validate_payload(&request, meta)?;
+    let mut unique = std::collections::HashSet::new();
+    if request.subcategory_ids.iter().any(|id| !unique.insert(*id)) {
+        return Err(ApiError::validation(
+            meta,
+            "subcategory_ids must contain unique subcategory identifiers.",
+            "subcategory_ids",
+        ));
+    }
+    let mut transaction = state
+        .pool
+        .begin()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let category_id = if let Some(category_hash_id) = request.category_hash_id {
+        Some(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM menu_categories WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE FOR SHARE",
+            )
+            .bind(category_hash_id)
+            .bind(auth.cafe_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?
+            .ok_or_else(|| ApiError::not_found(meta))?,
+        )
+    } else {
+        None
+    };
+    let updated = sqlx::query(
+        r#"
+        WITH requested AS (
+            SELECT hash_id, (ordinality - 1)::INTEGER AS position
+            FROM unnest($1::UUID[]) WITH ORDINALITY AS item(hash_id, ordinality)
+        )
+        UPDATE menu_subcategories AS subcategory
+        SET position = requested.position, updated_by = $2, updated_at = NOW()
+        FROM requested
+        WHERE subcategory.hash_id = requested.hash_id
+          AND subcategory.cafe_id = $3
+          AND subcategory.is_deleted = FALSE
+          AND ($4::BIGINT IS NULL OR subcategory.category_id = $4)
+        "#,
+    )
+    .bind(&request.subcategory_ids)
+    .bind(auth.user_id)
+    .bind(auth.cafe_id)
+    .bind(category_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    if updated.rows_affected() != request.subcategory_ids.len() as u64 {
+        return Err(ApiError::conflict(meta));
+    }
+    insert_audit_event(
+        &mut transaction,
+        auth.cafe_id,
+        Some(auth.user_id),
+        "menu.subcategories_reordered",
+        "menu_subcategory",
+        None,
+        meta,
+    )
+    .await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    cache::invalidate(&state.redis, auth.cafe_id, "menu").await;
+    Ok(success(
+        meta,
+        StatusCode::OK,
+        "Menu subcategories reordered successfully.",
+        Option::<()>::None,
+    ))
+}
+
 async fn reorder_menu_items(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
@@ -911,6 +1076,13 @@ async fn reorder_menu_items(
             meta,
             "item_ids must contain unique menu item identifiers.",
             "item_ids",
+        ));
+    }
+    if request.subcategory_hash_id.is_some() && request.uncategorized_only {
+        return Err(ApiError::validation(
+            meta,
+            "subcategory_hash_id and uncategorized_only cannot both be set.",
+            "subcategory_hash_id",
         ));
     }
     let mut transaction = state
@@ -933,16 +1105,44 @@ async fn reorder_menu_items(
     } else {
         None
     };
+    let subcategory_id = if let Some(subcategory_hash_id) = request.subcategory_hash_id {
+        Some(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM menu_subcategories \
+                 WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE \
+                   AND ($3::BIGINT IS NULL OR category_id = $3) \
+                 FOR SHARE",
+            )
+            .bind(subcategory_hash_id)
+            .bind(auth.cafe_id)
+            .bind(category_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|error| ApiError::internal(meta, error))?
+            .ok_or_else(|| ApiError::not_found(meta))?,
+        )
+    } else {
+        None
+    };
     let existing = sqlx::query_scalar::<_, i64>(
         r#"
         SELECT id FROM menu_items
-        WHERE cafe_id = $1 AND ($2::BIGINT IS NULL OR category_id = $2)
+        WHERE cafe_id = $1
+          AND is_deleted = FALSE
+          AND ($2::BIGINT IS NULL OR category_id = $2)
+          AND (
+              (NOT $3::BOOLEAN AND $4::BIGINT IS NULL)
+              OR ($3::BOOLEAN AND subcategory_id IS NULL)
+              OR ($4::BIGINT IS NOT NULL AND subcategory_id = $4)
+          )
         ORDER BY id
         FOR UPDATE
         "#,
     )
     .bind(auth.cafe_id)
     .bind(category_id)
+    .bind(request.uncategorized_only)
+    .bind(subcategory_id)
     .fetch_all(&mut *transaction)
     .await
     .map_err(|error| ApiError::internal(meta, error))?;
@@ -962,13 +1162,21 @@ async fn reorder_menu_items(
         FROM requested
         WHERE menu_item.hash_id = requested.hash_id
           AND menu_item.cafe_id = $3
+          AND menu_item.is_deleted = FALSE
           AND ($4::BIGINT IS NULL OR menu_item.category_id = $4)
+          AND (
+              (NOT $5::BOOLEAN AND $6::BIGINT IS NULL)
+              OR ($5::BOOLEAN AND menu_item.subcategory_id IS NULL)
+              OR ($6::BIGINT IS NOT NULL AND menu_item.subcategory_id = $6)
+          )
         "#,
     )
     .bind(&request.item_ids)
     .bind(auth.user_id)
     .bind(auth.cafe_id)
     .bind(category_id)
+    .bind(request.uncategorized_only)
+    .bind(subcategory_id)
     .execute(&mut *transaction)
     .await
     .map_err(|error| ApiError::internal(meta, error))?;
@@ -1005,6 +1213,14 @@ async fn list_items(
     Query(query): Query<MenuItemsQuery>,
 ) -> Result<Response, ApiError> {
     require_read(&auth, meta)?;
+    let uncategorized_only = query.uncategorized_only.unwrap_or(false);
+    if query.subcategory_hash_id.is_some() && uncategorized_only {
+        return Err(ApiError::validation(
+            meta,
+            "subcategory_hash_id and uncategorized_only cannot both be set.",
+            "subcategory_hash_id",
+        ));
+    }
     let plan = SearchQueryPlan::build_with_config(query.search, &state.search, meta)?;
     let (cat_hash_id, cat_id) =
         parse_category_filter(query.category_hash_id, query.category_id.as_deref(), meta)?;
@@ -1017,8 +1233,14 @@ async fn list_items(
     let limit = search::parse_limit(query.limit, default_limit, state.search.max_limit, meta)?;
     let offset = (page - 1) * limit;
     let cache_filter = format!(
-        "items:mode={:?}:q={}:cat_uuid={:?}:cat_id={:?}:avail={:?}:page={page}:limit={limit}",
-        plan.mode, plan.raw_normalized, cat_hash_id, cat_id, query.is_available
+        "items:mode={:?}:q={}:cat_uuid={:?}:cat_id={:?}:sub_uuid={:?}:uncat={}:avail={:?}:page={page}:limit={limit}",
+        plan.mode,
+        plan.raw_normalized,
+        cat_hash_id,
+        cat_id,
+        query.subcategory_hash_id,
+        uncategorized_only,
+        query.is_available
     );
     let cache_key = cache::versioned_key(&state.redis, auth.cafe_id, "menu", &cache_filter).await;
     if let Some(key) = &cache_key
@@ -1048,14 +1270,18 @@ async fn list_items(
                   AND ($2::uuid IS NULL OR c.hash_id = $2)
                   AND ($3::bigint IS NULL OR i.category_id = $3)
                   AND ($4::boolean IS NULL OR i.is_today_available = $4)
-                ORDER BY i.sort_order_index ASC, i.name ASC
-                LIMIT $5 OFFSET $6
+                  AND ($5::uuid IS NULL OR s.hash_id = $5)
+                  AND (NOT $6::boolean OR i.subcategory_id IS NULL)
+                ORDER BY i.sort_order_index ASC, i.name ASC, i.id ASC
+                LIMIT $7 OFFSET $8
                 "#,
             )
             .bind(auth.cafe_id)
             .bind(cat_hash_id)
             .bind(cat_id)
             .bind(query.is_available)
+            .bind(query.subcategory_hash_id)
+            .bind(uncategorized_only)
             .bind(limit)
             .bind(offset)
             .fetch_all(&state.pool)
@@ -1077,15 +1303,19 @@ async fn list_items(
                   AND ($2::uuid IS NULL OR c.hash_id = $2)
                   AND ($3::bigint IS NULL OR i.category_id = $3)
                   AND ($4::boolean IS NULL OR i.is_today_available = $4)
-                  AND lower(i.name) LIKE $5 ESCAPE E'\\'
-                ORDER BY (lower(i.name) = $6) DESC, i.sort_order_index ASC, i.name ASC
-                LIMIT $7 OFFSET $8
+                  AND ($5::uuid IS NULL OR s.hash_id = $5)
+                  AND (NOT $6::boolean OR i.subcategory_id IS NULL)
+                  AND lower(i.name) LIKE $7 ESCAPE E'\\'
+                ORDER BY (lower(i.name) = $8) DESC, i.sort_order_index ASC, i.name ASC, i.id ASC
+                LIMIT $9 OFFSET $10
                 "#,
             )
             .bind(auth.cafe_id)
             .bind(cat_hash_id)
             .bind(cat_id)
             .bind(query.is_available)
+            .bind(query.subcategory_hash_id)
+            .bind(uncategorized_only)
             .bind(&plan.prefix_pattern)
             .bind(&plan.raw_normalized)
             .bind(limit)
@@ -1110,6 +1340,8 @@ async fn list_items(
                   AND ($2::uuid IS NULL OR c.hash_id = $2)
                   AND ($3::bigint IS NULL OR i.category_id = $3)
                   AND ($4::boolean IS NULL OR i.is_today_available = $4)
+                  AND ($11::uuid IS NULL OR s.hash_id = $11)
+                  AND (NOT $12::boolean OR i.subcategory_id IS NULL)
                   AND (
                       lower(i.name) LIKE $5 ESCAPE E'\\'
                       OR (
@@ -1134,7 +1366,8 @@ async fn list_items(
                     END DESC,
                     GREATEST(similarity(lower(i.name), $7), word_similarity($7, lower(i.name))) DESC,
                     i.sort_order_index ASC,
-                    i.name ASC
+                    i.name ASC,
+                    i.id ASC
                 LIMIT $9 OFFSET $10
                 "#,
             )
@@ -1148,6 +1381,8 @@ async fn list_items(
             .bind(&plan.prefix_pattern)
             .bind(limit)
             .bind(offset)
+            .bind(query.subcategory_hash_id)
+            .bind(uncategorized_only)
             .fetch_all(&state.pool)
             .await
         }
@@ -1215,16 +1450,37 @@ async fn create_item(
         meta,
     )
     .await?;
+    if request.sort_order_index.is_some_and(|v| v < 0) {
+        return Err(ApiError::validation(
+            meta,
+            "sort_order_index must be zero or greater.",
+            "sort_order_index",
+        ));
+    }
+    let sort_order_index = match request.sort_order_index {
+        Some(v) => v,
+        None => {
+            normalize_and_next_menu_item_sort_order(
+                &mut transaction,
+                auth.cafe_id,
+                category_id,
+                subcategory_id,
+                auth.user_id,
+                meta,
+            )
+            .await?
+        }
+    };
     let row = sqlx::query(
         r#"
         INSERT INTO menu_items
             (cafe_id, name, description, food_type, duration, duration_seconds,
              category_id, subcategory_id, is_today_available, is_simple_variation,
              cost_price, selling_price, stock_quantity, quantity, purchase_unit,
-             created_by, updated_by)
+             sort_order_index, created_by, updated_by)
         VALUES ($1, $2, $3, $4, COALESCE($5, 15), $6,
                 $7, $8, COALESCE($9, TRUE), COALESCE($10, TRUE),
-                $11, $12, $13, $14, $15, $16, $16)
+                $11, $12, $13, $14, $15, $16, $17, $17)
         RETURNING hash_id, name, description, food_type, duration, duration_seconds,
                   category_id, subcategory_id, is_today_available, is_simple_variation,
                   cost_price, selling_price, stock_quantity, quantity,
@@ -1246,6 +1502,7 @@ async fn create_item(
     .bind(stock_quantity)
     .bind(&quantity)
     .bind(&request.purchase_unit)
+    .bind(sort_order_index)
     .bind(auth.user_id)
     .fetch_one(&mut *transaction)
     .await
@@ -1355,11 +1612,38 @@ async fn update_item(
             "selling_price",
         ));
     }
+    if request.sort_order_index.is_some_and(|v| v < 0) {
+        return Err(ApiError::validation(
+            meta,
+            "sort_order_index must be zero or greater.",
+            "sort_order_index",
+        ));
+    }
     let mut transaction = state
         .pool
         .begin()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
+    let existing = sqlx::query(
+        "SELECT id, category_id, subcategory_id, sort_order_index \
+         FROM menu_items WHERE hash_id = $1 AND cafe_id = $2 AND is_deleted = FALSE FOR UPDATE",
+    )
+    .bind(item_id)
+    .bind(auth.cafe_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    let existing_category_id: Option<i64> = existing
+        .try_get("category_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let existing_subcategory_id: Option<i64> = existing
+        .try_get("subcategory_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let existing_sort_order: i32 = existing
+        .try_get("sort_order_index")
+        .map_err(|error| ApiError::internal(meta, error))?;
+
     let category_id = resolve_category(
         &mut transaction,
         auth.cafe_id,
@@ -1374,6 +1658,36 @@ async fn update_item(
         meta,
     )
     .await?;
+    let scope_changed =
+        category_id != existing_category_id || subcategory_id != existing_subcategory_id;
+    let next_sort_order = if scope_changed {
+        compact_menu_item_scope_after_removal(
+            &mut transaction,
+            auth.cafe_id,
+            existing_category_id,
+            existing_subcategory_id,
+            existing_sort_order,
+            auth.user_id,
+            meta,
+        )
+        .await?;
+        match request.sort_order_index {
+            Some(v) => v,
+            None => {
+                normalize_and_next_menu_item_sort_order(
+                    &mut transaction,
+                    auth.cafe_id,
+                    category_id,
+                    subcategory_id,
+                    auth.user_id,
+                    meta,
+                )
+                .await?
+            }
+        }
+    } else {
+        request.sort_order_index.unwrap_or(existing_sort_order)
+    };
     let res = sqlx::query(
         r#"
         UPDATE menu_items
@@ -1391,9 +1705,10 @@ async fn update_item(
             stock_quantity = COALESCE($12, stock_quantity),
             quantity = COALESCE($13, quantity),
             purchase_unit = COALESCE($14, purchase_unit),
-            updated_by = $15,
+            sort_order_index = $15,
+            updated_by = $16,
             updated_at = NOW()
-        WHERE hash_id = $16 AND cafe_id = $17 AND is_deleted = FALSE
+        WHERE hash_id = $17 AND cafe_id = $18 AND is_deleted = FALSE
         "#,
     )
     .bind(request.name.trim())
@@ -1410,6 +1725,7 @@ async fn update_item(
     .bind(request.stock_quantity)
     .bind(&request.quantity)
     .bind(&request.purchase_unit)
+    .bind(next_sort_order)
     .bind(auth.user_id)
     .bind(item_id)
     .bind(auth.cafe_id)
@@ -1473,19 +1789,37 @@ async fn delete_item(
         .begin()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
-    let res = sqlx::query(
+    let deleted = sqlx::query(
         "UPDATE menu_items SET is_deleted = TRUE, is_today_available = FALSE, updated_by = $1, updated_at = NOW() \
-         WHERE hash_id = $2 AND cafe_id = $3 AND is_deleted = FALSE",
+         WHERE hash_id = $2 AND cafe_id = $3 AND is_deleted = FALSE \
+         RETURNING category_id, subcategory_id, sort_order_index",
     )
     .bind(auth.user_id)
     .bind(item_id)
     .bind(auth.cafe_id)
-    .execute(&mut *transaction)
+    .fetch_optional(&mut *transaction)
     .await
-    .map_err(|error| ApiError::internal(meta, error))?;
-    if res.rows_affected() == 0 {
-        return Err(ApiError::not_found(meta));
-    }
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    let deleted_category_id: Option<i64> = deleted
+        .try_get("category_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let deleted_subcategory_id: Option<i64> = deleted
+        .try_get("subcategory_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    let deleted_sort_order: i32 = deleted
+        .try_get("sort_order_index")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    compact_menu_item_scope_after_removal(
+        &mut transaction,
+        auth.cafe_id,
+        deleted_category_id,
+        deleted_subcategory_id,
+        deleted_sort_order,
+        auth.user_id,
+        meta,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO sync_tombstones (cafe_id, entity_type, record_hash_id) \
          VALUES ($1, 'menu_items', $2) \
@@ -1713,6 +2047,276 @@ async fn reset_sold_out(
         "Sold-out board reset successfully.",
         Option::<()>::None,
     ))
+}
+
+pub(super) async fn normalize_and_next_menu_item_sort_order(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    cafe_id: i64,
+    category_id: Option<i64>,
+    subcategory_id: Option<i64>,
+    user_id: i64,
+    meta: RequestMeta,
+) -> Result<i32, ApiError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, sort_order_index
+        FROM menu_items
+        WHERE cafe_id = $1
+          AND is_deleted = FALSE
+          AND category_id IS NOT DISTINCT FROM $2
+          AND subcategory_id IS NOT DISTINCT FROM $3
+        ORDER BY sort_order_index ASC, id ASC
+        FOR UPDATE
+        "#,
+    )
+    .bind(cafe_id)
+    .bind(category_id)
+    .bind(subcategory_id)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    let mut needs_normalization = false;
+    let mut max_index: i32 = -1;
+    let mut entries = Vec::with_capacity(rows.len());
+
+    for row in &rows {
+        let id: i64 = row
+            .try_get("id")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        let sort_order: i32 = row
+            .try_get("sort_order_index")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        if sort_order < 0 || !seen.insert(sort_order) {
+            needs_normalization = true;
+        }
+        if sort_order > max_index {
+            max_index = sort_order;
+        }
+        entries.push((id, sort_order));
+    }
+
+    if needs_normalization {
+        for (seq, (id, current_order)) in entries.iter().enumerate() {
+            let target = seq as i32;
+            if *current_order != target {
+                sqlx::query(
+                    "UPDATE menu_items \
+                     SET sort_order_index = $1, updated_by = $2, updated_at = NOW() \
+                     WHERE id = $3 AND cafe_id = $4",
+                )
+                .bind(target)
+                .bind(user_id)
+                .bind(*id)
+                .bind(cafe_id)
+                .execute(&mut **transaction)
+                .await
+                .map_err(|error| ApiError::internal(meta, error))?;
+            }
+        }
+        return Ok(rows.len() as i32);
+    }
+
+    Ok(max_index.saturating_add(1))
+}
+
+pub(super) async fn compact_menu_item_scope_after_removal(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    cafe_id: i64,
+    category_id: Option<i64>,
+    subcategory_id: Option<i64>,
+    removed_sort_order: i32,
+    user_id: i64,
+    meta: RequestMeta,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        r#"
+        UPDATE menu_items
+        SET sort_order_index = sort_order_index - 1,
+            updated_by = $5,
+            updated_at = NOW()
+        WHERE cafe_id = $1
+          AND is_deleted = FALSE
+          AND category_id IS NOT DISTINCT FROM $2
+          AND subcategory_id IS NOT DISTINCT FROM $3
+          AND sort_order_index > $4
+        "#,
+    )
+    .bind(cafe_id)
+    .bind(category_id)
+    .bind(subcategory_id)
+    .bind(removed_sort_order)
+    .bind(user_id)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(())
+}
+
+pub(super) fn plan_normalized_sort_positions(entries: &[(i64, i32)]) -> (Vec<(i64, i32)>, i32) {
+    if entries.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    let mut needs_normalization = false;
+    let mut max_index: i32 = -1;
+    for (_, current) in entries {
+        if *current < 0 || !seen.insert(*current) {
+            needs_normalization = true;
+        }
+        if *current > max_index {
+            max_index = *current;
+        }
+    }
+    if needs_normalization {
+        let updates = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(seq, (id, current))| {
+                let target = seq as i32;
+                (*current != target).then_some((*id, target))
+            })
+            .collect();
+        return (updates, entries.len() as i32);
+    }
+    (Vec::new(), max_index.saturating_add(1))
+}
+
+pub(super) async fn normalize_and_next_category_position(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    cafe_id: i64,
+    user_id: i64,
+    meta: RequestMeta,
+) -> Result<i32, ApiError> {
+    let rows = sqlx::query(
+        "SELECT id, position FROM menu_categories \
+         WHERE cafe_id = $1 AND is_deleted = FALSE \
+         ORDER BY position ASC, id ASC FOR UPDATE",
+    )
+    .bind(cafe_id)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id: i64 = row
+            .try_get("id")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        let position: i32 = row
+            .try_get("position")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        entries.push((id, position));
+    }
+    let (updates, next_position) = plan_normalized_sort_positions(&entries);
+    for (id, target) in updates {
+        sqlx::query(
+            "UPDATE menu_categories \
+             SET position = $1, updated_by = $2, updated_at = NOW() \
+             WHERE id = $3 AND cafe_id = $4",
+        )
+        .bind(target)
+        .bind(user_id)
+        .bind(id)
+        .bind(cafe_id)
+        .execute(&mut **transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    }
+    Ok(next_position)
+}
+
+pub(super) async fn compact_category_scope_after_removal(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    cafe_id: i64,
+    removed_position: i32,
+    user_id: i64,
+    meta: RequestMeta,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE menu_categories \
+         SET position = position - 1, updated_by = $3, updated_at = NOW() \
+         WHERE cafe_id = $1 AND is_deleted = FALSE AND position > $2",
+    )
+    .bind(cafe_id)
+    .bind(removed_position)
+    .bind(user_id)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(())
+}
+
+pub(super) async fn normalize_and_next_subcategory_position(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    cafe_id: i64,
+    category_id: i64,
+    user_id: i64,
+    meta: RequestMeta,
+) -> Result<i32, ApiError> {
+    let rows = sqlx::query(
+        "SELECT id, position FROM menu_subcategories \
+         WHERE cafe_id = $1 AND category_id = $2 AND is_deleted = FALSE \
+         ORDER BY position ASC, id ASC FOR UPDATE",
+    )
+    .bind(cafe_id)
+    .bind(category_id)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id: i64 = row
+            .try_get("id")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        let position: i32 = row
+            .try_get("position")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        entries.push((id, position));
+    }
+    let (updates, next_position) = plan_normalized_sort_positions(&entries);
+    for (id, target) in updates {
+        sqlx::query(
+            "UPDATE menu_subcategories \
+             SET position = $1, updated_by = $2, updated_at = NOW() \
+             WHERE id = $3 AND cafe_id = $4",
+        )
+        .bind(target)
+        .bind(user_id)
+        .bind(id)
+        .bind(cafe_id)
+        .execute(&mut **transaction)
+        .await
+        .map_err(|error| ApiError::internal(meta, error))?;
+    }
+    Ok(next_position)
+}
+
+pub(super) async fn compact_subcategory_scope_after_removal(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    cafe_id: i64,
+    category_id: i64,
+    removed_position: i32,
+    user_id: i64,
+    meta: RequestMeta,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE menu_subcategories \
+         SET position = position - 1, updated_by = $4, updated_at = NOW() \
+         WHERE cafe_id = $1 AND category_id = $2 AND is_deleted = FALSE AND position > $3",
+    )
+    .bind(cafe_id)
+    .bind(category_id)
+    .bind(removed_position)
+    .bind(user_id)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(())
 }
 
 async fn resolve_category(
@@ -1990,6 +2594,7 @@ mod tests {
         );
 
         let item_res = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/menu/items?page=0")
@@ -2002,5 +2607,104 @@ mod tests {
             item_res.status(),
             axum::http::StatusCode::UNPROCESSABLE_ENTITY
         );
+
+        let sub_uuid = Uuid::new_v4();
+        let conflict_scope_res = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/menu/items?subcategory_hash_id={sub_uuid}&uncategorized_only=true"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            conflict_scope_res.status(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+
+    #[test]
+    fn reorder_menu_items_request_supports_subcategory_and_uncategorized_scopes() {
+        let cat_id = Uuid::new_v4();
+        let sub_id = Uuid::new_v4();
+        let item_id = Uuid::new_v4();
+
+        let scoped: super::ReorderMenuItemsRequest = serde_json::from_value(serde_json::json!({
+            "item_ids": [item_id],
+            "category_hash_id": cat_id,
+            "subcategory_hash_id": sub_id
+        }))
+        .expect("scoped reorder request should deserialize");
+        assert_eq!(scoped.category_hash_id, Some(cat_id));
+        assert_eq!(scoped.subcategory_hash_id, Some(sub_id));
+        assert!(!scoped.uncategorized_only);
+
+        let uncat: super::ReorderMenuItemsRequest = serde_json::from_value(serde_json::json!({
+            "item_ids": [item_id],
+            "category_hash_id": cat_id,
+            "uncategorized_only": true
+        }))
+        .expect("uncategorized reorder request should deserialize");
+        assert!(uncat.uncategorized_only);
+        assert_eq!(uncat.subcategory_hash_id, None);
+    }
+
+    #[tokio::test]
+    async fn reorder_menu_items_endpoint_rejects_conflicting_scope_flags() {
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/menu/items/reorder",
+                axum::routing::put(super::reorder_menu_items),
+            )
+            .with_state(test_state())
+            .layer(Extension(AuthContext::for_test(
+                1,
+                &["owner"],
+                &["menu:write"],
+            )))
+            .layer(Extension(meta()));
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/menu/items/reorder")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "item_ids": [Uuid::new_v4()],
+                            "subcategory_hash_id": Uuid::new_v4(),
+                            "uncategorized_only": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn reorder_subcategories_request_validates_bounds() {
+        use validator::Validate;
+
+        let empty: super::ReorderSubcategoriesRequest = serde_json::from_value(serde_json::json!({
+            "subcategory_ids": []
+        }))
+        .expect("empty list should deserialize");
+        assert!(empty.validate().is_err());
+
+        let cat_id = Uuid::new_v4();
+        let valid: super::ReorderSubcategoriesRequest = serde_json::from_value(serde_json::json!({
+            "subcategory_ids": [Uuid::new_v4(), Uuid::new_v4()],
+            "category_hash_id": cat_id
+        }))
+        .expect("valid scoped request should deserialize");
+        assert!(valid.validate().is_ok());
+        assert_eq!(valid.category_hash_id, Some(cat_id));
     }
 }

@@ -132,13 +132,6 @@ struct AttendanceQuery {
     limit: Option<i64>,
 }
 
-#[derive(Debug, Deserialize, Validate)]
-#[serde(deny_unknown_fields)]
-struct ComboReorderRequest {
-    #[validate(length(min = 1, max = 500))]
-    combo_ids: Vec<Uuid>,
-}
-
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/api/v1/staff/employees", get(list_employees))
@@ -190,7 +183,6 @@ pub fn routes(state: AppState) -> Router<AppState> {
             "/api/v1/menu/items/{item_id}/recipe",
             put(link_menu_item_recipe),
         )
-        .route("/api/v1/combos/reorder", put(reorder_combos))
         .route_layer(middleware::from_fn_with_state(state, authenticate))
 }
 
@@ -1832,58 +1824,6 @@ async fn link_menu_item_recipe(
         StatusCode::OK,
         "Menu recipe linked successfully.",
         serde_json::json!({ "hash_id": link_hash, "recipe_id": rid }),
-    ))
-}
-
-async fn reorder_combos(
-    State(state): State<AppState>,
-    Extension(meta): Extension<RequestMeta>,
-    Extension(auth): Extension<AuthContext>,
-    Json(request): Json<ComboReorderRequest>,
-) -> Result<Response, ApiError> {
-    require_permission(&auth, "menu:write", meta)?;
-    validate_payload(&request, meta)?;
-    let mut transaction = state
-        .pool
-        .begin()
-        .await
-        .map_err(|error| ApiError::internal(meta, error))?;
-    for (position, combo_id) in request.combo_ids.iter().enumerate() {
-        let position = i32::try_from(position).map_err(|_| ApiError::payload_too_large(meta))?;
-        let result = sqlx::query(
-            "UPDATE combos SET sort_order_index = $1, modification_date = NOW(), updated_by = $2 \
-             WHERE hash_id = $3 AND cafe_id = $4",
-        )
-        .bind(position)
-        .bind(auth.user_id)
-        .bind(combo_id)
-        .bind(auth.cafe_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| ApiError::internal(meta, error))?;
-        if result.rows_affected() == 0 {
-            return Err(ApiError::conflict(meta));
-        }
-    }
-    insert_audit_event(
-        &mut transaction,
-        auth.cafe_id,
-        Some(auth.user_id),
-        "combos.reordered",
-        "combo",
-        None,
-        meta,
-    )
-    .await?;
-    transaction
-        .commit()
-        .await
-        .map_err(|error| ApiError::internal(meta, error))?;
-    Ok(success(
-        meta,
-        StatusCode::OK,
-        "Combos reordered successfully.",
-        Option::<()>::None,
     ))
 }
 
