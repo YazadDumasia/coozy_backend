@@ -160,7 +160,7 @@ Default database pool/timeouts and rate limits live in [`config/default.toml`](.
 - Redis-backed per-IP, auth-route, authenticated-user, heavy-route, and API-key rate limits plus HTTP concurrency/timeout guards
 - Deduplicated `SECURITY_RED_ALERT` logging, `audit_events`, and owner/admin `security_red_alert` notifications on token reuse or flood spikes
 - Cafe-scoped, durable in-app notifications with role-based inbox access
-- Docker and Docker Compose deployment
+- Docker and Docker Compose deployment with HAProxy Blue/Green & progressive Canary (`1% → 20% → 25% → 50% → 100%`) rollouts, instant rollback, two-phase graceful draining (clean `1012` WebSocket & SSE close), Expand-and-Contract migration compatibility, version-isolated Redis read caches, and Kubernetes + Argo Rollouts manifests (`deploy/k8s/`)
 
 ## Requirements
 
@@ -521,14 +521,20 @@ curl -sS http://localhost:8081/api/v1/auth/sessions \
 - Readiness: `http://localhost:8081/readyz`
 - Metrics (authenticated): `http://localhost:8081/metrics`
 
-## Database migrations
+## Database migrations & CLI modes
 
-Migrations are registered and executed from Rust code. The application:
+Migrations are registered and executed from Rust code. By default (`database.auto_migrate = true`), server startup runs pending migrations automatically; for multi-replica production deployments, set `COOZY__DATABASE__AUTO_MIGRATE=false` and run dedicated CLI subcommands:
 
-1. Creates the migration-history table
+- `./coozy_backend serve` (default): HTTP + WebSocket/SSE server (and background workers when `server.enable_background_workers = true`)
+- `./coozy_backend migrate`: apply migrations and seed roles/permissions idempotently, then exit
+- `./coozy_backend worker`: run dedicated background workers (outbox relay, sync drainer, retention cleanup) with graceful `SIGTERM` drain
+
+During migration execution, the application:
+
+1. Creates/updates the `schema_migrations` history table (tracking `min_compatible_version` for N-1 Expand-and-Contract rollback safety)
 2. Acquires a PostgreSQL advisory lock
-3. Checks migration version and checksum
-4. Executes the pending migration transactionally
+3. Checks migration version, backward-compatibility window, and checksum
+4. Executes pending migrations transactionally (allowing safe overlap/rollback across expand migrations while blocking unsafe contract rollbacks)
 5. Seeds roles and permissions idempotently
 
 No external `.sql` migration files are required.
@@ -574,6 +580,19 @@ assets/
 config/
 ├── default.toml
 └── low-resource.toml
+deploy/
+├── haproxy/
+│   └── haproxy.cfg
+└── k8s/
+    ├── README.md
+    ├── analysis-template.yaml
+    ├── configmap.yaml
+    ├── kustomization.yaml
+    ├── migration-job.yaml
+    ├── pdb.yaml
+    ├── rollout.yaml
+    ├── services.yaml
+    └── worker-deployment.yaml
 docs/
 ├── coozy_backend.postman_collection.json
 ├── coozy_backend.postman_environment.json
@@ -582,6 +601,7 @@ docs/
 └── operations.md
 scripts/
 ├── backup-postgres.sh
+├── deploy-zero-downtime.sh
 ├── docker-entrypoint.sh
 ├── run-local.sh
 └── setup-local.sh
