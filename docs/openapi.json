@@ -3,7 +3,7 @@
   "info": {
     "title": "Coozy The Cafe API",
     "version": "2.7.0-PROD",
-    "description": "POS, Kitchen Display (KDS Pub/Sub + WS + SSE), Auth Self-Service & TOTP MFA, Webhooks & API Key Integrations, POS Shifts & Cash Drawer, Tax/Discount/App Settings, Customers/Reservations/Loyalty/Waitlist, Menu/Variations/Reviews/Combos, Inventory/BOM Recipes/Purchase Bills, Staff Operations, 21 BI Reports + Demand Insights, 9 Bounded Drill-Downs, and Complete Bi-Directional Offline Sync API."
+    "description": "POS, Kitchen Display (KDS Pub/Sub + WS + SSE), Auth Self-Service & TOTP MFA, 33-Permission RBAC & Tier-Scoped User Activity Logs, Webhooks & API Key Integrations, POS Shifts & Cash Drawer, Tax/Discount/App Settings, Customers/Reservations/Loyalty/Waitlist, Menu/Variations (minutes+seconds duration, nullable variation name, text quantity, flexible food_type)/Reviews/Combos, Inventory/BOM Recipes/Purchase Bills, Staff Operations, 21 BI Reports + Demand Insights, 9 Bounded Drill-Downs, and Complete Bi-Directional Offline Sync API."
   },
   "servers": [
     {
@@ -48,7 +48,7 @@
         "tags": [
           "activity_logs"
         ],
-        "summary": "Purge user activity audit logs (Owner or Superuser only)"
+        "summary": "Purge user activity audit logs (Owner, Superuser, or activity:delete)"
       }
     },
     "/api/v1/activity-logs/purge": {
@@ -56,7 +56,7 @@
         "tags": [
           "activity_logs"
         ],
-        "summary": "Purge user activity audit logs by scope (Owner or Superuser only)"
+        "summary": "Purge user activity audit logs by scope (Owner, Superuser, or activity:delete)"
       }
     },
     "/api/v1/activity-logs/{hash_id}": {
@@ -64,7 +64,7 @@
         "tags": [
           "activity_logs"
         ],
-        "summary": "Delete a single user activity log entry (Owner or Superuser only)",
+        "summary": "Delete a single user activity log entry (Owner, Superuser, or activity:delete)",
         "parameters": [
           {
             "name": "hash_id",
@@ -148,7 +148,8 @@
         "tags": [
           "RBAC"
         ],
-        "summary": "List defined permissions"
+        "summary": "List defined permissions",
+        "description": "Returns the 33 seeded permissions (30 Flutter client scopes incl. sold_out:write, reservations:write, expenditure:write, activity:read, activity:delete, ai:use plus backend admin/legacy scopes) and any custom tenant permissions."
       },
       "post": {
         "tags": [
@@ -162,7 +163,8 @@
         "tags": [
           "RBAC"
         ],
-        "summary": "List assignable roles"
+        "summary": "List assignable roles",
+        "description": "Returns the 8 default system roles (superuser, owner, admin, manager, waiter, cashier, chef, staff) and custom roles; chef includes sold_out:write, waiter includes reservations:write, and only owner/superuser carry activity:delete by default."
       },
       "post": {
         "tags": [
@@ -1084,13 +1086,15 @@
         "tags": [
           "operations"
         ],
-        "summary": "List expenditures"
+        "summary": "List expenditures",
+        "description": "Requires staff:manage or expenditure:write permission."
       },
       "post": {
         "tags": [
           "operations"
         ],
-        "summary": "Create income or expense entry"
+        "summary": "Create income or expense entry",
+        "description": "Requires staff:manage or expenditure:write permission."
       }
     },
     "/api/v1/expenditures/categories": {
@@ -1098,13 +1102,15 @@
         "tags": [
           "operations"
         ],
-        "summary": "List expenditure categories"
+        "summary": "List expenditure categories",
+        "description": "Requires staff:manage or expenditure:write permission."
       },
       "post": {
         "tags": [
           "operations"
         ],
-        "summary": "Create expenditure category"
+        "summary": "Create expenditure category",
+        "description": "Requires staff:manage or expenditure:write permission."
       }
     },
     "/api/v1/expenditures/categories/{category_id}": {
@@ -1113,6 +1119,7 @@
           "operations"
         ],
         "summary": "Replace expenditure category",
+        "description": "Requires staff:manage or expenditure:write permission.",
         "parameters": [
           {
             "name": "category_id",
@@ -1710,7 +1717,8 @@
         "tags": [
           "menu"
         ],
-        "summary": "Create menu item"
+        "summary": "Create menu item",
+        "description": "Accepts duration (minutes), optional duration_seconds (0-59), optional is_simple_variation, flexible food_type labels (up to 50 chars), and string-or-number quantity."
       }
     },
     "/api/v1/menu/items/reorder": {
@@ -1743,6 +1751,7 @@
           "menu"
         ],
         "summary": "Replace menu item",
+        "description": "Accepts duration (minutes), optional duration_seconds (0-59), optional is_simple_variation, flexible food_type labels (up to 50 chars), and string-or-number quantity.",
         "parameters": [
           {
             "name": "item_id",
@@ -1759,6 +1768,7 @@
           "menu"
         ],
         "summary": "Update menu item",
+        "description": "Partially updates menu item fields including duration (minutes), duration_seconds (0-59), is_simple_variation, flexible food_type (up to 50 chars), and string-or-number quantity.",
         "parameters": [
           {
             "name": "item_id",
@@ -1793,6 +1803,7 @@
           "sold-out board"
         ],
         "summary": "Toggle menu item availability",
+        "description": "Requires menu:write or sold_out:write permission (default for chef).",
         "parameters": [
           {
             "name": "item_id",
@@ -1879,6 +1890,7 @@
           "menu"
         ],
         "summary": "Create variation for menu item",
+        "description": "Supports optional nullable name (for simple-item default variations), string-or-number quantity, duration (minutes), and optional duration_seconds (0-59).",
         "parameters": [
           {
             "name": "item_id",
@@ -1897,6 +1909,7 @@
           "sold-out board"
         ],
         "summary": "Toggle menu item variation availability",
+        "description": "Requires menu:write or sold_out:write permission (default for chef).",
         "parameters": [
           {
             "name": "item_id",
@@ -2005,6 +2018,7 @@
           "menu"
         ],
         "summary": "Replace menu item variation",
+        "description": "Supports optional nullable name (simple-item default variation), string-or-number quantity (defaults to '1' for 'Unit'), duration (minutes), and optional duration_seconds (0-59).",
         "parameters": [
           {
             "name": "variation_id",
@@ -2021,6 +2035,7 @@
           "menu"
         ],
         "summary": "Update menu item variation",
+        "description": "Updates variation fields including nullable name, string-or-number quantity, duration (minutes), and duration_seconds (0-59), and re-syncs parent is_simple_variation.",
         "parameters": [
           {
             "name": "variation_id",
@@ -2548,6 +2563,7 @@
           "reservations"
         ],
         "summary": "List reservations",
+        "description": "Requires tables:read, tables:write, or reservations:write permission.",
         "parameters": [
           {
             "name": "date",
@@ -2570,7 +2586,8 @@
         "tags": [
           "customers"
         ],
-        "summary": "Create table reservation with double-booking check"
+        "summary": "Create table reservation with double-booking check",
+        "description": "Requires tables:write or reservations:write permission (default for waiter)."
       }
     },
     "/api/v1/reservations/{reservation_id}": {
@@ -3146,6 +3163,7 @@
           "sold-out board"
         ],
         "summary": "Get sold-out board catalog bundle",
+        "description": "Requires menu:read, menu:write, or sold_out:write permission.",
         "parameters": [
           {
             "name": "category_id",
@@ -3174,7 +3192,8 @@
         "tags": [
           "sold-out board"
         ],
-        "summary": "Mark all items and variations available"
+        "summary": "Mark all items and variations available",
+        "description": "Requires menu:write or sold_out:write permission (default for chef)."
       }
     },
     "/api/v1/staff/employees": {
@@ -3302,7 +3321,8 @@
         "tags": [
           "sync"
         ],
-        "summary": "Batch offline mutations with per-mutation receipts"
+        "summary": "Batch offline mutations with per-mutation receipts",
+        "description": "Supports all 32 synced entities (incl. Drift v3 menu_items/menu_item_variations durationSeconds, isSimpleVariation, flexible foodType, nullable variation name, and text quantity) and accepts reservations:write / expenditure:write scopes."
       }
     },
     "/api/v1/sync/conflicts": {
@@ -3398,7 +3418,8 @@
         "tags": [
           "sync"
         ],
-        "summary": "Push offline mutations"
+        "summary": "Push offline mutations",
+        "description": "Supports all 32 synced entities including Drift v3 menu_items/menu_item_variations (duration, durationSeconds, isSimpleVariation, flexible foodType, nullable variation name, text quantity) and accepts reservations:write / expenditure:write scopes."
       }
     },
     "/api/v1/sync/snapshot": {
@@ -3406,7 +3427,8 @@
         "tags": [
           "sync"
         ],
-        "summary": "Full multi-table snapshot hydration"
+        "summary": "Full multi-table snapshot hydration",
+        "description": "Returns camelCase records across 32 tenant tables including durationSeconds, isSimpleVariation, nullable variation name, and text quantity."
       }
     },
     "/api/v1/tables": {

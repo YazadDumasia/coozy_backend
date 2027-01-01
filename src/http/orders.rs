@@ -2477,9 +2477,16 @@ async fn lock_and_price_item(
         if stock < requested {
             return Err(ApiError::insufficient_stock(meta));
         }
-        let name: String = row
+        let variation_name: Option<String> = row
             .try_get("name")
             .map_err(|error| ApiError::internal(meta, error))?;
+        let item_name: String = row
+            .try_get("item_name")
+            .map_err(|error| ApiError::internal(meta, error))?;
+        let resolved_name = variation_name
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or(item_name);
         sqlx::query(
             "UPDATE menu_item_variations SET stock_quantity = stock_quantity - $1 WHERE id = $2",
         )
@@ -2491,7 +2498,7 @@ async fn lock_and_price_item(
         return Ok(PricedItem {
             item_id,
             variation_id: Some(variation_id),
-            item_name: name,
+            item_name: resolved_name,
             selling_price: row
                 .try_get("selling_price")
                 .map_err(|error| ApiError::internal(meta, error))?,

@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "a7b6d240-9b4a-4e21-8c3e-260000000001",
     "name": "Coozy The Cafe Backend API (v2.7.0-PROD)",
-    "description": "Complete Postman collection for coozy_backend.\n\nRecommended Call Order:\n1. 01. Health Check (No Auth): Liveness (/healthz), Readiness (/readyz)\n2. 02. Auth: Run 'Login' first (auto-saves access_token & refresh_token from admin@coozy.local / CoozyAdmin#2026!)\n3. 03-11: Run any Admin, Menu, Tables, Orders, Checkout/Shifts, Inventory, Reports, Sync, or Settings endpoints\n4. 12. Observability (Authenticated): Metrics & OpenAPI Spec\n5. Use 'Refresh Token' when access_token expires (15m), or 'Change Password' (and re-run Login) to update the default password.",
+    "description": "Complete Postman collection for coozy_backend (v016 / Flutter Drift v3 parity).\n\nRecommended Call Order:\n1. 01. Health Check (No Auth): Liveness (/healthz), Readiness (/readyz)\n2. 02. Auth: Run 'Login' first (auto-saves access_token & refresh_token from admin@coozy.local / CoozyAdmin#2026!)\n3. 03-11: Run any Admin/RBAC (33 permissions, 8 roles) & Activity Logs, Menu/Variations (duration + duration_seconds, nullable name, text quantity, flexible food_type), Sold-Out Board, Tables/Reservations, Orders, Checkout/Shifts, Inventory, Reports, Sync, or Settings endpoints\n4. 12. Observability (Authenticated): Metrics & OpenAPI Spec\n5. Use 'Refresh Token' when access_token expires (15m), or 'Change Password' (and re-run Login) to update the default password.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "auth": {
@@ -197,9 +197,9 @@
             "url": "{{base_url}}/api/v1/activity-logs"
           }
         },
-        { "name": "Delete Activity Log Entry (Owner/Superuser Only)", "request": { "method": "DELETE", "url": "{{base_url}}/api/v1/activity-logs/{{activity_log_hash_id}}" } },
+        { "name": "Delete Activity Log Entry (Owner/Superuser/activity:delete)", "request": { "method": "DELETE", "url": "{{base_url}}/api/v1/activity-logs/{{activity_log_hash_id}}" } },
         {
-          "name": "Purge Activity Logs by Date Scope (Owner/Superuser Only)",
+          "name": "Purge Activity Logs by Date Scope (Owner/Superuser/activity:delete)",
           "request": {
             "method": "POST",
             "header": [{ "key": "Content-Type", "value": "application/json" }],
@@ -266,11 +266,86 @@
         { "name": "List Menu Categories", "request": { "method": "GET", "url": "{{base_url}}/api/v1/menu/categories" } },
         { "name": "List Menu Subcategories", "request": { "method": "GET", "url": "{{base_url}}/api/v1/menu/subcategories" } },
         { "name": "List Menu Items", "request": { "method": "GET", "url": "{{base_url}}/api/v1/menu/items?page=1&limit=50" } },
+        {
+          "name": "Create Menu Item (Minutes + Seconds)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json && json.data && json.data.hash_id) {",
+                  "  const store = pm.environment.name ? pm.environment : pm.collectionVariables;",
+                  "  store.set('item_id', json.data.hash_id);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"name\": \"Iced Matcha Latte\",\n  \"description\": null,\n  \"food_type\": \"Vegetarian\",\n  \"duration\": 3,\n  \"duration_seconds\": 30,\n  \"cost_price\": 65.00,\n  \"selling_price\": 180.00,\n  \"quantity\": \"250\",\n  \"purchase_unit\": \"ml\",\n  \"is_simple_variation\": true\n}" },
+            "url": "{{base_url}}/api/v1/menu/items"
+          }
+        },
+        {
+          "name": "Update Menu Item (Partial Patch)",
+          "request": {
+            "method": "PATCH",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"food_type\": \"Vegan\",\n  \"duration\": 4,\n  \"duration_seconds\": 15,\n  \"quantity\": \"300 ml\",\n  \"purchase_unit\": \"Milliliter\"\n}" },
+            "url": "{{base_url}}/api/v1/menu/items/{{item_id}}"
+          }
+        },
         { "name": "List Item Variations", "request": { "method": "GET", "url": "{{base_url}}/api/v1/menu/items/{{item_id}}/variations" } },
+        {
+          "name": "Create Item Variation (Nullable Name + Text Quantity)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json && json.data && json.data.hash_id) {",
+                  "  const store = pm.environment.name ? pm.environment : pm.collectionVariables;",
+                  "  store.set('variation_id', json.data.hash_id);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"name\": null,\n  \"quantity\": \"1\",\n  \"purchase_unit\": \"Unit\",\n  \"cost_price\": 65.00,\n  \"selling_price\": 180.00,\n  \"duration\": 3,\n  \"duration_seconds\": 30\n}" },
+            "url": "{{base_url}}/api/v1/menu/items/{{item_id}}/variations"
+          }
+        },
+        {
+          "name": "Update Item Variation",
+          "request": {
+            "method": "PATCH",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"name\": \"Grande\",\n  \"quantity\": \"350\",\n  \"purchase_unit\": \"Milliliter\",\n  \"duration\": 4,\n  \"duration_seconds\": 45\n}" },
+            "url": "{{base_url}}/api/v1/menu/variations/{{variation_id}}"
+          }
+        },
         { "name": "List Item Reviews", "request": { "method": "GET", "url": "{{base_url}}/api/v1/menu/items/{{item_id}}/reviews" } },
         { "name": "List Combos", "request": { "method": "GET", "url": "{{base_url}}/api/v1/combos" } },
         { "name": "Search Suggestions (Typeahead)", "request": { "method": "GET", "url": "{{base_url}}/api/v1/search/suggestions?q=lat&scope=all&limit=10" } },
         { "name": "Sold-Out Board", "request": { "method": "GET", "url": "{{base_url}}/api/v1/sold-out-board?status=all" } },
+        {
+          "name": "Toggle Menu Item Availability (sold_out:write / menu:write)",
+          "request": {
+            "method": "PATCH",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"is_today_available\": false\n}" },
+            "url": "{{base_url}}/api/v1/menu/items/{{item_id}}/availability"
+          }
+        },
         { "name": "Reset All Sold-Out Items", "request": { "method": "POST", "url": "{{base_url}}/api/v1/sold-out-board/reset-all" } }
       ]
     },
@@ -290,6 +365,15 @@
         },
         { "name": "Loyalty Leaderboard", "request": { "method": "GET", "url": "{{base_url}}/api/v1/loyalty/leaderboard" } },
         { "name": "List Reservations", "request": { "method": "GET", "url": "{{base_url}}/api/v1/reservations" } },
+        {
+          "name": "Create Reservation (reservations:write / tables:write)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"customer_name\": \"Elena Vance\",\n  \"phone_number\": \"9876543210\",\n  \"iso_code\": \"+91\",\n  \"table_name\": \"T1\",\n  \"reservation_date_time\": \"2027-01-15T14:00:00Z\",\n  \"number_of_people\": 4,\n  \"occasion\": \"Birthday\",\n  \"notes\": \"Window booth preferred\"\n}" },
+            "url": "{{base_url}}/api/v1/reservations"
+          }
+        },
         { "name": "List Waitlist", "request": { "method": "GET", "url": "{{base_url}}/api/v1/waitlist?status=waiting" } },
         { "name": "Clear Waitlist History", "request": { "method": "DELETE", "url": "{{base_url}}/api/v1/waitlist/history" } }
       ]
@@ -377,6 +461,15 @@
         { "name": "List Staff Leaves", "request": { "method": "GET", "url": "{{base_url}}/api/v1/staff/leaves" } },
         { "name": "List Expenditure Categories", "request": { "method": "GET", "url": "{{base_url}}/api/v1/expenditures/categories" } },
         { "name": "List Expenditures", "request": { "method": "GET", "url": "{{base_url}}/api/v1/expenditures" } },
+        {
+          "name": "Create Expenditure (expenditure:write / staff:manage)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"type_name\": \"EXPENSE\",\n  \"category_name\": \"Utilities\",\n  \"amount\": \"7450.00\",\n  \"party_name\": \"City Power Corp\",\n  \"date\": \"2027-01-01T10:00:00Z\",\n  \"payment_method\": \"UPI\",\n  \"notes\": \"Monthly cafe electricity bill\"\n}" },
+            "url": "{{base_url}}/api/v1/expenditures"
+          }
+        },
         { "name": "List Recipes", "request": { "method": "GET", "url": "{{base_url}}/api/v1/recipes" } }
       ]
     },
@@ -427,6 +520,15 @@
         { "name": "Sync Snapshot", "request": { "method": "GET", "url": "{{base_url}}/api/v1/sync/snapshot" } },
         { "name": "Sync Incremental Pull", "request": { "method": "GET", "url": "{{base_url}}/api/v1/sync/pull?_device_id={{device_id}}&limit=200" } },
         { "name": "Sync Pull Activity Logs (Chunked)", "request": { "method": "GET", "url": "{{base_url}}/api/v1/sync/pull?_device_id={{device_id}}&entity_types=user_activity_logs&limit=100" } },
+        {
+          "name": "Sync Batch Mutations (Menu v3 Fields)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"cafeId\": \"coozy_cafe_main\",\n  \"deviceId\": \"{{device_id}}\",\n  \"batchId\": \"batch_postman_menu_01\",\n  \"clientTimestamp\": \"2027-01-01T10:00:00Z\",\n  \"mutations\": [\n    {\n      \"id\": 1001,\n      \"entityType\": \"menu_items\",\n      \"operation\": \"CREATE\",\n      \"recordHashId\": \"{{$guid}}\",\n      \"payload\": {\n        \"name\": \"Iced Matcha Latte\",\n        \"description\": null,\n        \"foodType\": \"Vegetarian\",\n        \"duration\": 3,\n        \"durationSeconds\": 30,\n        \"isTodayAvailable\": true,\n        \"isSimpleVariation\": true,\n        \"costPrice\": 65.00,\n        \"sellingPrice\": 180.00,\n        \"quantity\": \"250\",\n        \"purchaseUnit\": \"Milliliter\"\n      }\n    }\n  ]\n}" },
+            "url": "{{base_url}}/api/v1/sync/batch-mutations"
+          }
+        },
         {
           "name": "Sync Orders Chunk Batch",
           "request": {
@@ -484,6 +586,8 @@
     { "key": "cafe_id", "value": "1", "type": "string" },
     { "key": "cafe_hash_id", "value": "", "type": "string" },
     { "key": "device_id", "value": "pos-device-01", "type": "string" },
-    { "key": "activity_log_hash_id", "value": "", "type": "string" }
+    { "key": "activity_log_hash_id", "value": "", "type": "string" },
+    { "key": "item_id", "value": "", "type": "string" },
+    { "key": "variation_id", "value": "", "type": "string" }
   ]
 }

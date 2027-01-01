@@ -16,10 +16,14 @@ INSERT INTO permissions (name, description) VALUES
     ('system:admin', 'Manage cafe-wide configuration'),
     ('users:manage', 'Create and manage cafe login accounts'),
     ('staff:manage', 'Manage staff and attendance'),
+    ('activity:read', 'Inspect team activity timeline, login events, and permission diffs'),
+    ('activity:delete', 'Delete or purge team activity audit logs'),
     ('menu:read', 'Read menu catalog'),
     ('menu:write', 'Manage menu catalog'),
+    ('sold_out:write', 'Manage Sold Out Today availability overrides'),
     ('tables:read', 'Read floor and table state'),
     ('tables:write', 'Manage tables and reservations'),
+    ('reservations:write', 'Create, update, seat, and cancel customer table reservations'),
     ('orders:read', 'Read orders'),
     ('orders:write', 'Create and update orders'),
     ('kitchen:read', 'Read kitchen tickets'),
@@ -33,10 +37,12 @@ INSERT INTO permissions (name, description) VALUES
     ('inventory:read', 'Read inventory and stock ledgers'),
     ('inventory:write', 'Manage inventory and purchases'),
     ('reports:read', 'Read reports and drill-downs'),
+    ('expenditure:write', 'Record, edit, and delete operational expenditures'),
     ('settings:read', 'Read user and cafe settings'),
     ('settings:write', 'Update user and cafe settings'),
     ('integrations:read', 'Read integration service status'),
     ('notifications:read', 'Read and update the user''s notification inbox'),
+    ('ai:use', 'Use the AI assistant to inspect cafe operations'),
     ('sync:read', 'Read cafe synchronization data'),
     ('sync:write', 'Submit cafe synchronization changes'),
     ('api_keys:manage', 'Create, rotate, and revoke API keys')
@@ -45,7 +51,17 @@ ON CONFLICT (name) DO NOTHING;
 INSERT INTO role_permissions (role_id, permission_id)
 SELECT r.id, p.id
 FROM roles r CROSS JOIN permissions p
-WHERE r.name IN ('superuser', 'admin', 'owner')
+WHERE r.name IN ('superuser', 'owner')
+  AND NOT EXISTS (
+      SELECT 1 FROM role_permissions existing WHERE existing.role_id = r.id
+  )
+ON CONFLICT (role_id, permission_id) DO NOTHING;
+
+INSERT INTO role_permissions (role_id, permission_id)
+SELECT r.id, p.id
+FROM roles r CROSS JOIN permissions p
+WHERE r.name = 'admin'
+  AND p.name <> 'activity:delete'
   AND NOT EXISTS (
       SELECT 1 FROM role_permissions existing WHERE existing.role_id = r.id
   )
@@ -55,7 +71,7 @@ INSERT INTO role_permissions (role_id, permission_id)
 SELECT r.id, p.id
 FROM roles r CROSS JOIN permissions p
 WHERE r.name = 'manager'
-  AND p.name <> 'api_keys:manage'
+  AND p.name NOT IN ('api_keys:manage', 'activity:delete')
   AND NOT EXISTS (
       SELECT 1 FROM role_permissions existing WHERE existing.role_id = r.id
   )
@@ -67,6 +83,7 @@ FROM (VALUES
     ('waiter', 'menu:read'),
     ('waiter', 'tables:read'),
     ('waiter', 'tables:write'),
+    ('waiter', 'reservations:write'),
     ('waiter', 'orders:read'),
     ('waiter', 'orders:write'),
     ('waiter', 'customers:read'),
@@ -84,6 +101,7 @@ FROM (VALUES
     ('cashier', 'invoices:write'),
     ('cashier', 'notifications:read'),
     ('chef', 'menu:read'),
+    ('chef', 'sold_out:write'),
     ('chef', 'orders:read'),
     ('chef', 'kitchen:read'),
     ('chef', 'kitchen:write'),

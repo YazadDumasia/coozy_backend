@@ -14,7 +14,7 @@ Redis-backed atomic token buckets are shared by all API instances. Defaults are 
 
 The server uses the TCP peer address by default and ignores forwarding headers from untrusted peers. If deployed behind a proxy, set `server.trusted_proxy_ips` to the exact proxy IPs; only then will the middleware resolve `X-Forwarded-For` from the trusted chain. Keep this list restricted to proxies you operate.
 
-Every protected operation must check a named permission, and the tenant ID comes from the authenticated identity rather than client input. The generic `staff` role has no `staff:manage` permission; migration 4 removes the historical grant for existing databases. Assign the minimum needed role and permission set.
+Every protected operation must check a named permission, and the tenant ID comes from the authenticated identity rather than client input. The generic `staff` role has no `staff:manage` permission. Assign the minimum needed role and permission set.
 
 Notifications are persisted for active staff with `orders:read` or `kitchen:read`, in the same transaction as order creation, and transactionally enqueued in `outbox_events`. Background workers relay events to Redis Pub/Sub (`events:cafe:{cafe_hash_id}` and `kds:cafe:{cafe_hash_id}`) for KDS WebSocket subscribers and `GET /api/v1/notifications/stream` SSE clients, as well as delivering HMAC-SHA256 signed HTTPS webhooks (`webhooks` / `webhook_deliveries`) with exponential backoff and SSRF IP filtering.
 

@@ -572,11 +572,13 @@ async fn apply_generic_mutation_inner(
                 .ok_or_else(|| {
                     ApiError::validation(meta, "name must contain 1 to 255 characters.", "name")
                 })?;
-            let food_type = json_str(&payload, &["foodType", "food_type"]).unwrap_or("veg");
-            if !matches!(food_type, "veg" | "non-veg" | "vegan" | "egg") {
+            let food_type = json_str(&payload, &["foodType", "food_type"])
+                .filter(|v| !v.is_empty())
+                .unwrap_or("veg");
+            if food_type.chars().count() > 50 {
                 return Err(ApiError::validation(
                     meta,
-                    "foodType must be veg, non-veg, vegan, or egg.",
+                    "foodType must contain at most 50 characters.",
                     "foodType",
                 ));
             }
@@ -590,6 +592,14 @@ async fn apply_generic_mutation_inner(
                 .unwrap_or(Decimal::ZERO)
                 .max(Decimal::ZERO);
             let duration = json_i32(&payload, &["duration"]).unwrap_or(15).max(0);
+            let duration_seconds = json_i32(&payload, &["durationSeconds", "duration_seconds"])
+                .map(|s| s.clamp(0, 59));
+            let purchase_unit = json_str(&payload, &["purchaseUnit", "purchase_unit"])
+                .filter(|v| !v.is_empty() && v.chars().count() <= 50);
+            let quantity = super::validation::resolve_quantity_with_unit(
+                super::validation::json_quantity_text(&payload, &["quantity"]),
+                purchase_unit,
+            );
             let is_today_available =
                 json_bool(&payload, &["isTodayAvailable", "is_today_available"]).unwrap_or(true);
             let is_simple_variation =
@@ -634,16 +644,17 @@ async fn apply_generic_mutation_inner(
             sqlx::query(
                 r#"
                 INSERT INTO menu_items
-                    (cafe_id, hash_id, name, description, food_type, duration,
+                    (cafe_id, hash_id, name, description, food_type, duration, duration_seconds,
                      category_id, subcategory_id, is_today_available, is_simple_variation,
-                     cost_price, selling_price, stock_quantity, sort_order_index,
-                     is_deleted, created_by, updated_by)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, FALSE, $15, $15)
+                     cost_price, selling_price, stock_quantity, quantity, purchase_unit,
+                     sort_order_index, is_deleted, created_by, updated_by)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, FALSE, $18, $18)
                 ON CONFLICT (hash_id)
                 DO UPDATE SET name = EXCLUDED.name,
                               description = EXCLUDED.description,
                               food_type = EXCLUDED.food_type,
                               duration = EXCLUDED.duration,
+                              duration_seconds = EXCLUDED.duration_seconds,
                               category_id = COALESCE(EXCLUDED.category_id, menu_items.category_id),
                               subcategory_id = COALESCE(EXCLUDED.subcategory_id, menu_items.subcategory_id),
                               is_today_available = EXCLUDED.is_today_available,
@@ -651,6 +662,8 @@ async fn apply_generic_mutation_inner(
                               cost_price = EXCLUDED.cost_price,
                               selling_price = EXCLUDED.selling_price,
                               stock_quantity = EXCLUDED.stock_quantity,
+                              quantity = EXCLUDED.quantity,
+                              purchase_unit = EXCLUDED.purchase_unit,
                               sort_order_index = EXCLUDED.sort_order_index,
                               is_deleted = FALSE,
                               updated_by = EXCLUDED.updated_by,
@@ -663,6 +676,7 @@ async fn apply_generic_mutation_inner(
             .bind(json_str(&payload, &["description"]))
             .bind(food_type)
             .bind(duration)
+            .bind(duration_seconds)
             .bind(category_id)
             .bind(subcategory_id)
             .bind(is_today_available)
@@ -670,6 +684,8 @@ async fn apply_generic_mutation_inner(
             .bind(cost_price)
             .bind(selling_price)
             .bind(stock_quantity)
+            .bind(&quantity)
+            .bind(purchase_unit)
             .bind(sort_order)
             .bind(auth.user_id)
             .execute(&mut *transaction)
@@ -699,11 +715,14 @@ async fn apply_generic_mutation_inner(
             let hash_id = json_uuid(&payload, &["hashId", "hash_id"])
                 .or(record_hash_id)
                 .ok_or_else(|| ApiError::validation(meta, "hashId is required.", "hashId"))?;
-            let name = json_str(&payload, &["name"])
-                .filter(|v| !v.is_empty() && v.len() <= 150)
-                .ok_or_else(|| {
-                    ApiError::validation(meta, "name must contain 1 to 150 characters.", "name")
-                })?;
+            let name = json_str(&payload, &["name"]).filter(|v| !v.is_empty());
+            if name.is_some_and(|v| v.chars().count() > 150) {
+                return Err(ApiError::validation(
+                    meta,
+                    "name must contain at most 150 characters.",
+                    "name",
+                ));
+            }
             let menu_item_id = if let Some(item_hash) =
                 json_uuid(&payload, &["menuItemHashId", "menu_item_hash_id"])
             {
@@ -737,9 +756,12 @@ async fn apply_generic_mutation_inner(
                     "menuItemHashId",
                 ));
             };
-            let quantity = json_decimal(&payload, &["quantity"])
-                .unwrap_or(Decimal::ONE)
-                .max(Decimal::ZERO);
+            let purchase_unit = json_str(&payload, &["purchaseUnit", "purchase_unit"])
+                .filter(|v| !v.is_empty() && v.chars().count() <= 50);
+            let quantity = super::validation::resolve_quantity_with_unit(
+                super::validation::json_quantity_text(&payload, &["quantity"]),
+                purchase_unit,
+            );
             let selling_price = json_decimal(&payload, &["sellingPrice", "selling_price"])
                 .unwrap_or(Decimal::ZERO)
                 .max(Decimal::ZERO);
@@ -755,13 +777,15 @@ async fn apply_generic_mutation_inner(
                 .unwrap_or(0)
                 .max(0);
             let duration = json_i32(&payload, &["duration"]).unwrap_or(15).max(0);
+            let duration_seconds = json_i32(&payload, &["durationSeconds", "duration_seconds"])
+                .map(|s| s.clamp(0, 59));
             sqlx::query(
                 r#"
                 INSERT INTO menu_item_variations
                     (cafe_id, hash_id, menu_item_id, name, quantity, purchase_unit,
                      is_today_available, cost_price, selling_price, stock_quantity,
-                     sort_order_index, duration, is_deleted, created_by, updated_by)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, FALSE, $13, $13)
+                     sort_order_index, duration, duration_seconds, is_deleted, created_by, updated_by)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, FALSE, $14, $14)
                 ON CONFLICT (hash_id)
                 DO UPDATE SET name = EXCLUDED.name,
                               quantity = EXCLUDED.quantity,
@@ -772,6 +796,7 @@ async fn apply_generic_mutation_inner(
                               stock_quantity = EXCLUDED.stock_quantity,
                               sort_order_index = EXCLUDED.sort_order_index,
                               duration = EXCLUDED.duration,
+                              duration_seconds = EXCLUDED.duration_seconds,
                               is_deleted = FALSE,
                               updated_by = EXCLUDED.updated_by,
                               updated_at = NOW()
@@ -781,14 +806,15 @@ async fn apply_generic_mutation_inner(
             .bind(hash_id)
             .bind(menu_item_id)
             .bind(name)
-            .bind(quantity)
-            .bind(json_str(&payload, &["purchaseUnit", "purchase_unit"]))
+            .bind(&quantity)
+            .bind(purchase_unit)
             .bind(is_today_available)
             .bind(cost_price)
             .bind(selling_price)
             .bind(stock_quantity)
             .bind(sort_order)
             .bind(duration)
+            .bind(duration_seconds)
             .bind(auth.user_id)
             .execute(&mut *transaction)
             .await
@@ -1105,7 +1131,7 @@ async fn apply_generic_mutation_inner(
             record_tombstone_tx(&mut transaction, auth.cafe_id, "waitlist", hash_id, meta).await?;
         }
         ("reservations", "CREATE" | "UPDATE") => {
-            require_sync_permission(auth, "tables:write", meta)?;
+            require_any_sync_permission(auth, &["tables:write", "reservations:write"], meta)?;
             let hash_id = json_uuid(&payload, &["hashId", "hash_id"])
                 .or(record_hash_id)
                 .ok_or_else(|| ApiError::validation(meta, "hashId is required.", "hashId"))?;
@@ -1177,7 +1203,7 @@ async fn apply_generic_mutation_inner(
             .map_err(|error| ApiError::internal(meta, error))?;
         }
         ("reservations", "DELETE") => {
-            require_sync_permission(auth, "tables:write", meta)?;
+            require_any_sync_permission(auth, &["tables:write", "reservations:write"], meta)?;
             let hash_id = record_hash_id.ok_or_else(|| {
                 ApiError::validation(meta, "recordHashId is required.", "recordHashId")
             })?;
@@ -1541,7 +1567,7 @@ async fn apply_generic_mutation_inner(
             record_tombstone_tx(&mut transaction, auth.cafe_id, "employees", hash_id, meta).await?;
         }
         ("expenditures", "CREATE" | "UPDATE") => {
-            require_sync_permission(auth, "staff:manage", meta)?;
+            require_any_sync_permission(auth, &["staff:manage", "expenditure:write"], meta)?;
             let hash_id = json_uuid(&payload, &["hashId", "hash_id"])
                 .or(record_hash_id)
                 .ok_or_else(|| ApiError::validation(meta, "hashId is required.", "hashId"))?;
@@ -1591,7 +1617,7 @@ async fn apply_generic_mutation_inner(
             .map_err(|error| ApiError::internal(meta, error))?;
         }
         ("expenditures", "DELETE") => {
-            require_sync_permission(auth, "staff:manage", meta)?;
+            require_any_sync_permission(auth, &["staff:manage", "expenditure:write"], meta)?;
             let hash_id = record_hash_id.ok_or_else(|| {
                 ApiError::validation(meta, "recordHashId is required.", "recordHashId")
             })?;
@@ -1931,7 +1957,7 @@ async fn snapshot(
         auth.cafe_id,
         row_limit,
         meta,
-        "SELECT id, hash_id, category_id, subcategory_id, name, description, food_type, duration, is_today_available, is_simple_variation, cost_price, selling_price, stock_quantity, quantity, purchase_unit, sort_order_index, created_at, updated_at FROM menu_items WHERE cafe_id = $1 AND is_deleted = FALSE ORDER BY sort_order_index ASC, id ASC",
+        "SELECT id, hash_id, category_id, subcategory_id, name, description, food_type, duration, duration_seconds, is_today_available, is_simple_variation, cost_price, selling_price, stock_quantity, quantity, purchase_unit, sort_order_index, created_at, updated_at FROM menu_items WHERE cafe_id = $1 AND is_deleted = FALSE ORDER BY sort_order_index ASC, id ASC",
     )
     .await?;
     any_truncated |= t;
@@ -1940,7 +1966,7 @@ async fn snapshot(
         auth.cafe_id,
         row_limit,
         meta,
-        "SELECT v.id, v.hash_id, v.menu_item_id, v.name, v.quantity, v.purchase_unit, v.is_today_available, v.cost_price, v.selling_price, v.stock_quantity, v.sort_order_index, v.duration, v.created_at, v.updated_at FROM menu_item_variations v JOIN menu_items i ON i.id = v.menu_item_id WHERE v.cafe_id = $1 AND v.is_deleted = FALSE AND i.is_deleted = FALSE ORDER BY v.sort_order_index ASC, v.id ASC",
+        "SELECT v.id, v.hash_id, v.menu_item_id, v.name, v.quantity, v.purchase_unit, v.is_today_available, v.cost_price, v.selling_price, v.stock_quantity, v.sort_order_index, v.duration, v.duration_seconds, v.created_at, v.updated_at FROM menu_item_variations v JOIN menu_items i ON i.id = v.menu_item_id WHERE v.cafe_id = $1 AND v.is_deleted = FALSE AND i.is_deleted = FALSE ORDER BY v.sort_order_index ASC, v.id ASC",
     )
     .await?;
     any_truncated |= t;
@@ -2501,14 +2527,16 @@ async fn apply_offline_activity_log(
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
     let affected = match operation {
-        "CREATE" | "UPDATE" => super::activity_logs::upsert_sync_activity_log_tx(
-            &mut transaction,
-            auth.cafe_id,
-            record_hash_id,
-            &payload,
-            meta,
-        )
-        .await?,
+        "CREATE" | "UPDATE" => {
+            super::activity_logs::upsert_sync_activity_log_tx(
+                &mut transaction,
+                auth.cafe_id,
+                record_hash_id,
+                &payload,
+                meta,
+            )
+            .await?
+        }
         "DELETE" => {
             let target_hash_id = record_hash_id.ok_or_else(|| {
                 ApiError::validation(
@@ -2699,15 +2727,17 @@ async fn batch_chunk(
                     .await
                     .map(Some)
                 }
-                "user_activity_logs" => apply_offline_activity_log(
-                    state.clone(),
-                    meta,
-                    auth.clone(),
-                    operation,
-                    record_hash_id,
-                    payload.clone(),
-                )
-                .await,
+                "user_activity_logs" => {
+                    apply_offline_activity_log(
+                        state.clone(),
+                        meta,
+                        auth.clone(),
+                        operation,
+                        record_hash_id,
+                        payload.clone(),
+                    )
+                    .await
+                }
                 _ => unreachable!("unexpected batch_type"),
             };
             match result {
@@ -3088,7 +3118,7 @@ pub(super) const PULL_ENTITY_SPECS: &[PullEntitySpec] = &[
         hash_select: "t.hash_id",
         ts_expr: "t.updated_at",
         from_clause: "menu_items t WHERE t.cafe_id = $1 AND t.is_deleted = FALSE",
-        select_cols: "t.id, t.hash_id, t.category_id, t.subcategory_id, t.name, t.description, t.food_type, t.duration, t.is_today_available, t.is_simple_variation, t.cost_price, t.selling_price, t.stock_quantity, t.quantity, t.purchase_unit, t.sort_order_index, t.created_at, t.updated_at",
+        select_cols: "t.id, t.hash_id, t.category_id, t.subcategory_id, t.name, t.description, t.food_type, t.duration, t.duration_seconds, t.is_today_available, t.is_simple_variation, t.cost_price, t.selling_price, t.stock_quantity, t.quantity, t.purchase_unit, t.sort_order_index, t.created_at, t.updated_at",
     },
     PullEntitySpec {
         entity_type: "menu_item_variations",
@@ -3096,7 +3126,7 @@ pub(super) const PULL_ENTITY_SPECS: &[PullEntitySpec] = &[
         hash_select: "t.hash_id",
         ts_expr: "t.updated_at",
         from_clause: "menu_item_variations t WHERE t.cafe_id = $1 AND t.is_deleted = FALSE",
-        select_cols: "t.id, t.hash_id, t.menu_item_id, t.name, t.quantity, t.purchase_unit, t.is_today_available, t.cost_price, t.selling_price, t.stock_quantity, t.sort_order_index, t.duration, t.created_at, t.updated_at",
+        select_cols: "t.id, t.hash_id, t.menu_item_id, t.name, t.quantity, t.purchase_unit, t.is_today_available, t.cost_price, t.selling_price, t.stock_quantity, t.sort_order_index, t.duration, t.duration_seconds, t.created_at, t.updated_at",
     },
     PullEntitySpec {
         entity_type: "customers",
@@ -3482,8 +3512,8 @@ async fn pull(
         }
     }
 
-    let wants_activity_logs = requested.is_empty()
-        || requested.iter().any(|r| r == "user_activity_logs");
+    let wants_activity_logs =
+        requested.is_empty() || requested.iter().any(|r| r == "user_activity_logs");
     if wants_activity_logs
         && let Ok(visibility) = super::activity_logs::caller_visibility(&auth, meta)
     {
@@ -3991,6 +4021,18 @@ pub(super) fn require_sync_permission(
     }
 }
 
+pub(super) fn require_any_sync_permission(
+    auth: &AuthContext,
+    permissions: &[&str],
+    meta: RequestMeta,
+) -> Result<(), ApiError> {
+    if permissions.iter().any(|perm| auth.has_permission(perm)) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(meta))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BatchMutationsRequest, ChunkBatchRequest};
@@ -4155,5 +4197,37 @@ mod sync_hardening_tests {
         ));
         assert!(!is_stale_client_update(Some(now), now));
         assert!(!is_stale_client_update(None, now));
+    }
+
+    #[test]
+    fn menu_sync_helpers_support_flutter_text_quantity_and_permissions() {
+        use crate::error::RequestMeta;
+        use crate::http::{
+            auth::AuthContext,
+            sync::require_any_sync_permission,
+            validation::{json_quantity_text, resolve_quantity_with_unit},
+        };
+
+        let meta = RequestMeta {
+            transaction_id: Uuid::new_v4(),
+        };
+        let chef = AuthContext::for_test(1, &["chef"], &["sold_out:write"]);
+        assert!(
+            require_any_sync_permission(&chef, &["menu:write", "sold_out:write"], meta).is_ok()
+        );
+        assert!(require_any_sync_permission(&chef, &["menu:write"], meta).is_err());
+
+        let payload = serde_json::json!({
+            "quantity": 1,
+            "purchaseUnit": "Unit"
+        });
+        assert_eq!(
+            resolve_quantity_with_unit(
+                json_quantity_text(&payload, &["quantity"]),
+                payload.get("purchaseUnit").and_then(|v| v.as_str()),
+            )
+            .as_deref(),
+            Some("1")
+        );
     }
 }

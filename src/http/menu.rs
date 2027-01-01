@@ -19,6 +19,10 @@ use super::{
     cache,
     search::{self, SearchMode, SearchQueryPlan},
     success,
+    validation::{
+        deserialize_optional_quantity_text, resolve_quantity_with_unit, validate_duration_seconds,
+        validate_food_type,
+    },
 };
 use crate::error::{ApiError, RequestMeta};
 
@@ -61,17 +65,22 @@ struct MenuItemRequest {
     name: String,
     #[validate(length(max = 4000))]
     description: Option<String>,
-    #[validate(length(min = 1, max = 50))]
+    #[validate(length(max = 50))]
     food_type: Option<String>,
     duration: Option<i32>,
+    duration_seconds: Option<i32>,
     category_hash_id: Option<Uuid>,
     subcategory_hash_id: Option<Uuid>,
     cost_price: Decimal,
     selling_price: Decimal,
     stock_quantity: Option<Decimal>,
+    #[serde(default, deserialize_with = "deserialize_optional_quantity_text")]
+    #[validate(length(max = 50))]
     quantity: Option<String>,
+    #[validate(length(max = 50))]
     purchase_unit: Option<String>,
     is_today_available: Option<bool>,
+    is_simple_variation: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Validate)]
@@ -108,9 +117,11 @@ struct MenuItemData {
     description: Option<String>,
     food_type: String,
     duration: i32,
+    duration_seconds: Option<i32>,
     category_hash_id: Option<Uuid>,
     subcategory_hash_id: Option<Uuid>,
     is_today_available: bool,
+    is_simple_variation: bool,
     cost_price: Decimal,
     selling_price: Decimal,
     stock_quantity: Decimal,
@@ -209,7 +220,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
 }
 
 fn require_read(auth: &AuthContext, meta: RequestMeta) -> Result<(), ApiError> {
-    if auth.has_permission("menu:read") || auth.has_permission("menu:write") {
+    if auth.has_permission("menu:read")
+        || auth.has_permission("menu:write")
+        || auth.has_permission("sold_out:write")
+    {
         Ok(())
     } else {
         Err(ApiError::forbidden(meta))
@@ -218,6 +232,14 @@ fn require_read(auth: &AuthContext, meta: RequestMeta) -> Result<(), ApiError> {
 
 fn require_write(auth: &AuthContext, meta: RequestMeta) -> Result<(), ApiError> {
     if auth.has_permission("menu:write") {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(meta))
+    }
+}
+
+fn require_sold_out_write(auth: &AuthContext, meta: RequestMeta) -> Result<(), ApiError> {
+    if auth.has_permission("menu:write") || auth.has_permission("sold_out:write") {
         Ok(())
     } else {
         Err(ApiError::forbidden(meta))
@@ -1013,9 +1035,9 @@ async fn list_items(
         SearchMode::Empty => {
             sqlx::query(
                 r#"
-                SELECT i.hash_id, i.name, i.description, i.food_type, i.duration,
+                SELECT i.hash_id, i.name, i.description, i.food_type, i.duration, i.duration_seconds,
                        c.hash_id AS category_hash_id, s.hash_id AS subcategory_hash_id,
-                       i.is_today_available, i.cost_price, i.selling_price,
+                       i.is_today_available, i.is_simple_variation, i.cost_price, i.selling_price,
                        i.stock_quantity, i.quantity, i.purchase_unit,
                        i.sort_order_index, i.created_at, i.updated_at
                 FROM menu_items i
@@ -1042,9 +1064,9 @@ async fn list_items(
         SearchMode::PrefixOnly => {
             sqlx::query(
                 r#"
-                SELECT i.hash_id, i.name, i.description, i.food_type, i.duration,
+                SELECT i.hash_id, i.name, i.description, i.food_type, i.duration, i.duration_seconds,
                        c.hash_id AS category_hash_id, s.hash_id AS subcategory_hash_id,
-                       i.is_today_available, i.cost_price, i.selling_price,
+                       i.is_today_available, i.is_simple_variation, i.cost_price, i.selling_price,
                        i.stock_quantity, i.quantity, i.purchase_unit,
                        i.sort_order_index, i.created_at, i.updated_at
                 FROM menu_items i
@@ -1075,9 +1097,9 @@ async fn list_items(
             let fuzzy = plan.fuzzy_term.as_deref().unwrap_or(&plan.raw_normalized);
             sqlx::query(
                 r#"
-                SELECT i.hash_id, i.name, i.description, i.food_type, i.duration,
+                SELECT i.hash_id, i.name, i.description, i.food_type, i.duration, i.duration_seconds,
                        c.hash_id AS category_hash_id, s.hash_id AS subcategory_hash_id,
-                       i.is_today_available, i.cost_price, i.selling_price,
+                       i.is_today_available, i.is_simple_variation, i.cost_price, i.selling_price,
                        i.stock_quantity, i.quantity, i.purchase_unit,
                        i.sort_order_index, i.created_at, i.updated_at
                 FROM menu_items i
@@ -1169,16 +1191,11 @@ async fn create_item(
             "stock_quantity",
         ));
     }
-    if !matches!(
-        request.food_type.as_deref(),
-        None | Some("veg") | Some("non-veg") | Some("vegan") | Some("egg")
-    ) {
-        return Err(ApiError::validation(
-            meta,
-            "food_type must be veg, non-veg, vegan, or egg.",
-            "food_type",
-        ));
-    }
+    let food_type = validate_food_type(meta, "food_type", request.food_type.as_deref())?;
+    let duration_seconds =
+        validate_duration_seconds(meta, "duration_seconds", request.duration_seconds)?;
+    let quantity =
+        resolve_quantity_with_unit(request.quantity.clone(), request.purchase_unit.as_deref());
     let mut transaction = state
         .pool
         .begin()
@@ -1201,13 +1218,15 @@ async fn create_item(
     let row = sqlx::query(
         r#"
         INSERT INTO menu_items
-            (cafe_id, name, description, food_type, duration, category_id,
-             subcategory_id, is_today_available, cost_price, selling_price,
-             stock_quantity, quantity, purchase_unit, created_by, updated_by)
-        VALUES ($1, $2, $3, $4, COALESCE($5, 15), $6, $7,
-                COALESCE($8, TRUE), $9, $10, $11, $12, $13, $14, $14)
-        RETURNING hash_id, name, description, food_type, duration,
-                  category_id, subcategory_id, is_today_available,
+            (cafe_id, name, description, food_type, duration, duration_seconds,
+             category_id, subcategory_id, is_today_available, is_simple_variation,
+             cost_price, selling_price, stock_quantity, quantity, purchase_unit,
+             created_by, updated_by)
+        VALUES ($1, $2, $3, $4, COALESCE($5, 15), $6,
+                $7, $8, COALESCE($9, TRUE), COALESCE($10, TRUE),
+                $11, $12, $13, $14, $15, $16, $16)
+        RETURNING hash_id, name, description, food_type, duration, duration_seconds,
+                  category_id, subcategory_id, is_today_available, is_simple_variation,
                   cost_price, selling_price, stock_quantity, quantity,
                   purchase_unit, sort_order_index, created_at, updated_at
         "#,
@@ -1215,15 +1234,17 @@ async fn create_item(
     .bind(auth.cafe_id)
     .bind(&request.name)
     .bind(&request.description)
-    .bind(request.food_type.as_deref().unwrap_or("veg"))
+    .bind(food_type.as_deref().unwrap_or("veg"))
     .bind(request.duration)
+    .bind(duration_seconds)
     .bind(category_id)
     .bind(subcategory_id)
     .bind(request.is_today_available)
+    .bind(request.is_simple_variation)
     .bind(request.cost_price)
     .bind(request.selling_price)
     .bind(stock_quantity)
-    .bind(&request.quantity)
+    .bind(&quantity)
     .bind(&request.purchase_unit)
     .bind(auth.user_id)
     .fetch_one(&mut *transaction)
@@ -1249,9 +1270,9 @@ async fn create_item(
     cache::invalidate(&state.redis, auth.cafe_id, "menu").await;
     let item = sqlx::query(
         r#"
-        SELECT i.hash_id, i.name, i.description, i.food_type, i.duration,
+        SELECT i.hash_id, i.name, i.description, i.food_type, i.duration, i.duration_seconds,
                c.hash_id AS category_hash_id, s.hash_id AS subcategory_hash_id,
-               i.is_today_available, i.cost_price, i.selling_price,
+               i.is_today_available, i.is_simple_variation, i.cost_price, i.selling_price,
                i.stock_quantity, i.quantity, i.purchase_unit,
                i.sort_order_index, i.created_at, i.updated_at
         FROM menu_items i
@@ -1283,9 +1304,9 @@ async fn get_item(
     require_read(&auth, meta)?;
     let row = sqlx::query(
         r#"
-        SELECT i.hash_id, i.name, i.description, i.food_type, i.duration,
+        SELECT i.hash_id, i.name, i.description, i.food_type, i.duration, i.duration_seconds,
                c.hash_id AS category_hash_id, s.hash_id AS subcategory_hash_id,
-               i.is_today_available, i.cost_price, i.selling_price,
+               i.is_today_available, i.is_simple_variation, i.cost_price, i.selling_price,
                i.stock_quantity, i.quantity, i.purchase_unit,
                i.sort_order_index, i.created_at, i.updated_at
         FROM menu_items i
@@ -1318,15 +1339,9 @@ async fn update_item(
 ) -> Result<Response, ApiError> {
     require_write(&auth, meta)?;
     validate_payload(&request, meta)?;
-    if let Some(food_type) = request.food_type.as_deref()
-        && !matches!(food_type, "veg" | "non-veg" | "vegan" | "egg")
-    {
-        return Err(ApiError::validation(
-            meta,
-            "food_type must be veg, non-veg, vegan, or egg.",
-            "food_type",
-        ));
-    }
+    let food_type = validate_food_type(meta, "food_type", request.food_type.as_deref())?;
+    let duration_seconds =
+        validate_duration_seconds(meta, "duration_seconds", request.duration_seconds)?;
     if request.cost_price < Decimal::ZERO
         || request.selling_price < Decimal::ZERO
         || request
@@ -1366,26 +1381,30 @@ async fn update_item(
             description = $2,
             food_type = COALESCE($3, food_type),
             duration = COALESCE($4, duration),
-            category_id = $5,
-            subcategory_id = $6,
-            is_today_available = COALESCE($7, is_today_available),
-            cost_price = $8,
-            selling_price = $9,
-            stock_quantity = COALESCE($10, stock_quantity),
-            quantity = COALESCE($11, quantity),
-            purchase_unit = COALESCE($12, purchase_unit),
-            updated_by = $13,
+            duration_seconds = COALESCE($5, duration_seconds),
+            category_id = $6,
+            subcategory_id = $7,
+            is_today_available = COALESCE($8, is_today_available),
+            is_simple_variation = COALESCE($9, is_simple_variation),
+            cost_price = $10,
+            selling_price = $11,
+            stock_quantity = COALESCE($12, stock_quantity),
+            quantity = COALESCE($13, quantity),
+            purchase_unit = COALESCE($14, purchase_unit),
+            updated_by = $15,
             updated_at = NOW()
-        WHERE hash_id = $14 AND cafe_id = $15 AND is_deleted = FALSE
+        WHERE hash_id = $16 AND cafe_id = $17 AND is_deleted = FALSE
         "#,
     )
     .bind(request.name.trim())
     .bind(&request.description)
-    .bind(request.food_type.as_deref())
+    .bind(food_type.as_deref())
     .bind(request.duration)
+    .bind(duration_seconds)
     .bind(category_id)
     .bind(subcategory_id)
     .bind(request.is_today_available)
+    .bind(request.is_simple_variation)
     .bind(request.cost_price)
     .bind(request.selling_price)
     .bind(request.stock_quantity)
@@ -1417,9 +1436,9 @@ async fn update_item(
     cache::invalidate(&state.redis, auth.cafe_id, "menu").await;
     let row = sqlx::query(
         r#"
-        SELECT i.hash_id, i.name, i.description, i.food_type, i.duration,
+        SELECT i.hash_id, i.name, i.description, i.food_type, i.duration, i.duration_seconds,
                c.hash_id AS category_hash_id, s.hash_id AS subcategory_hash_id,
-               i.is_today_available, i.cost_price, i.selling_price,
+               i.is_today_available, i.is_simple_variation, i.cost_price, i.selling_price,
                i.stock_quantity, i.quantity, i.purchase_unit,
                i.sort_order_index, i.created_at, i.updated_at
         FROM menu_items i
@@ -1507,7 +1526,7 @@ async fn update_item_availability(
     Path(item_id): Path<Uuid>,
     Json(request): Json<AvailabilityRequest>,
 ) -> Result<Response, ApiError> {
-    require_write(&auth, meta)?;
+    require_sold_out_write(&auth, meta)?;
     let mut transaction = state
         .pool
         .begin()
@@ -1557,7 +1576,7 @@ async fn update_variation_availability(
     Path((item_id, variation_id)): Path<(Uuid, Uuid)>,
     Json(request): Json<AvailabilityRequest>,
 ) -> Result<Response, ApiError> {
-    require_write(&auth, meta)?;
+    require_sold_out_write(&auth, meta)?;
     let mut transaction = state
         .pool
         .begin()
@@ -1649,7 +1668,7 @@ async fn reset_sold_out(
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Response, ApiError> {
-    require_write(&auth, meta)?;
+    require_sold_out_write(&auth, meta)?;
     let mut transaction = state
         .pool
         .begin()
@@ -1761,6 +1780,9 @@ fn map_menu_item(row: &sqlx::postgres::PgRow, meta: RequestMeta) -> Result<MenuI
         duration: row
             .try_get("duration")
             .map_err(|error| ApiError::internal(meta, error))?,
+        duration_seconds: row
+            .try_get("duration_seconds")
+            .map_err(|error| ApiError::internal(meta, error))?,
         category_hash_id: row
             .try_get("category_hash_id")
             .map_err(|error| ApiError::internal(meta, error))?,
@@ -1769,6 +1791,9 @@ fn map_menu_item(row: &sqlx::postgres::PgRow, meta: RequestMeta) -> Result<MenuI
             .map_err(|error| ApiError::internal(meta, error))?,
         is_today_available: row
             .try_get("is_today_available")
+            .map_err(|error| ApiError::internal(meta, error))?,
+        is_simple_variation: row
+            .try_get("is_simple_variation")
             .map_err(|error| ApiError::internal(meta, error))?,
         cost_price: row
             .try_get("cost_price")
@@ -1913,6 +1938,27 @@ mod tests {
         );
         assert!(parse_category_filter(None, Some("0"), meta()).is_err());
         assert!(parse_category_filter(None, Some("not-an-id"), meta()).is_err());
+    }
+
+    #[test]
+    fn menu_item_request_deserializes_flutter_fields_and_flexible_quantity() {
+        let req: super::MenuItemRequest = serde_json::from_value(serde_json::json!({
+            "name": "Iced Matcha Latte",
+            "description": null,
+            "food_type": "Vegetarian",
+            "duration": 4,
+            "duration_seconds": 30,
+            "cost_price": 60,
+            "selling_price": 180,
+            "quantity": 250,
+            "purchase_unit": "ml",
+            "is_simple_variation": true
+        }))
+        .expect("menu item request should deserialize");
+        assert_eq!(req.food_type.as_deref(), Some("Vegetarian"));
+        assert_eq!(req.duration_seconds, Some(30));
+        assert_eq!(req.quantity.as_deref(), Some("250"));
+        assert_eq!(req.is_simple_variation, Some(true));
     }
 
     #[tokio::test]

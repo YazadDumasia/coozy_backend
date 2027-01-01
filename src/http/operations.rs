@@ -206,6 +206,14 @@ fn require_permission(
     }
 }
 
+fn require_expenditure_permission(auth: &AuthContext, meta: RequestMeta) -> Result<(), ApiError> {
+    if auth.has_permission("staff:manage") || auth.has_permission("expenditure:write") {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(meta))
+    }
+}
+
 async fn list_employees(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
@@ -781,7 +789,7 @@ async fn list_expenditure_categories(
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Response, ApiError> {
-    require_permission(&auth, "staff:manage", meta)?;
+    require_expenditure_permission(&auth, meta)?;
     let rows = sqlx::query(
         "SELECT hash_id, name, type, icon_code_point, icon_font_family, color_hex, is_enabled \
          FROM expenditure_categories WHERE cafe_id = $1 AND is_enabled = TRUE \
@@ -820,7 +828,7 @@ async fn create_expenditure_category(
     Extension(auth): Extension<AuthContext>,
     Json(request): Json<ExpenditureCategoryRequest>,
 ) -> Result<Response, ApiError> {
-    require_permission(&auth, "staff:manage", meta)?;
+    require_expenditure_permission(&auth, meta)?;
     validate_payload(&request, meta)?;
     if !matches!(request.type_name.as_str(), "EXPENSE" | "INCOME") {
         return Err(ApiError::validation(
@@ -891,7 +899,7 @@ async fn update_expenditure_category(
     Path(category_id): Path<Uuid>,
     Json(request): Json<ExpenditureCategoryRequest>,
 ) -> Result<Response, ApiError> {
-    require_permission(&auth, "staff:manage", meta)?;
+    require_expenditure_permission(&auth, meta)?;
     validate_payload(&request, meta)?;
     if !matches!(request.type_name.as_str(), "EXPENSE" | "INCOME") {
         return Err(ApiError::validation(
@@ -955,7 +963,7 @@ async fn delete_expenditure_category(
     Extension(auth): Extension<AuthContext>,
     Path(category_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    require_permission(&auth, "staff:manage", meta)?;
+    require_expenditure_permission(&auth, meta)?;
     let mut transaction = state
         .pool
         .begin()
@@ -1000,7 +1008,7 @@ async fn list_expenditures(
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Response, ApiError> {
-    require_permission(&auth, "staff:manage", meta)?;
+    require_expenditure_permission(&auth, meta)?;
     let rows = sqlx::query(
         r#"
         SELECT hash_id, type, category_name, amount, party_name, date,
@@ -1046,7 +1054,7 @@ async fn create_expenditure(
     Extension(auth): Extension<AuthContext>,
     Json(request): Json<ExpenditureRequest>,
 ) -> Result<Response, ApiError> {
-    require_permission(&auth, "staff:manage", meta)?;
+    require_expenditure_permission(&auth, meta)?;
     validate_payload(&request, meta)?;
     if !matches!(request.type_name.as_str(), "EXPENSE" | "INCOME") {
         return Err(ApiError::validation(
@@ -1132,7 +1140,7 @@ async fn get_expenditure(
     Extension(auth): Extension<AuthContext>,
     Path(expenditure_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    require_permission(&auth, "staff:manage", meta)?;
+    require_expenditure_permission(&auth, meta)?;
     let row = sqlx::query(
         r#"
         SELECT hash_id, type, category_name, amount, party_name, date,
@@ -1173,7 +1181,7 @@ async fn update_expenditure(
     Path(expenditure_id): Path<Uuid>,
     Json(request): Json<ExpenditureRequest>,
 ) -> Result<Response, ApiError> {
-    require_permission(&auth, "staff:manage", meta)?;
+    require_expenditure_permission(&auth, meta)?;
     validate_payload(&request, meta)?;
     if !matches!(request.type_name.as_str(), "EXPENSE" | "INCOME") {
         return Err(ApiError::validation(
@@ -1260,7 +1268,7 @@ async fn delete_expenditure(
     Extension(auth): Extension<AuthContext>,
     Path(expenditure_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    require_permission(&auth, "staff:manage", meta)?;
+    require_expenditure_permission(&auth, meta)?;
     let mut transaction = state
         .pool
         .begin()

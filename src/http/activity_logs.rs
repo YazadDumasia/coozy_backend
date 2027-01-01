@@ -15,8 +15,7 @@ use uuid::Uuid;
 use super::{
     AppState,
     auth::{
-        AuthContext, AuditEvent, authenticate, insert_audit_event,
-        insert_audit_event_with_metadata,
+        AuditEvent, AuthContext, authenticate, insert_audit_event, insert_audit_event_with_metadata,
     },
     success,
 };
@@ -35,14 +34,17 @@ pub(super) fn caller_visibility(
     if auth.has_role("owner") || auth.has_role("superuser") || auth.has_role("admin") {
         return Ok(ViewerVisibility::All);
     }
-    if auth.has_role("manager") || auth.has_permission("users:manage") {
+    if auth.has_role("manager")
+        || auth.has_permission("users:manage")
+        || auth.has_permission("activity:read")
+    {
         return Ok(ViewerVisibility::BelowOwner);
     }
     Err(ApiError::forbidden(meta))
 }
 
 pub(super) fn can_delete_activity_logs(auth: &AuthContext) -> bool {
-    auth.has_role("owner") || auth.has_role("superuser")
+    auth.has_role("owner") || auth.has_role("superuser") || auth.has_permission("activity:delete")
 }
 
 pub(super) fn require_owner_or_superuser(
@@ -167,9 +169,7 @@ pub(super) async fn record_activity_tx(
     .bind(activity.target_user_hash_id)
     .bind(activity.target_username)
     .bind(activity.target_tier.map(|t| t.clamp(1, 3)))
-    .bind(
-        normalize_operation_type(activity.operation_type).unwrap_or("update"),
-    )
+    .bind(normalize_operation_type(activity.operation_type).unwrap_or("update"))
     .bind(activity.module)
     .bind(activity.entity_type)
     .bind(activity.entity_id)
@@ -198,9 +198,17 @@ fn classify_audit_event(event_type: &str, resource_type: &str) -> (&'static str,
     let ev = event_type.trim().to_ascii_lowercase();
     let res = resource_type.trim().to_ascii_lowercase();
 
-    let module = if ev.starts_with("auth.") || res.contains("session") || res.contains("password") || res.contains("mfa") {
+    let module = if ev.starts_with("auth.")
+        || res.contains("session")
+        || res.contains("password")
+        || res.contains("mfa")
+    {
         "auth"
-    } else if res.contains("user") || res.contains("role") || res.contains("permission") || ev.contains("rbac") {
+    } else if res.contains("user")
+        || res.contains("role")
+        || res.contains("permission")
+        || ev.contains("rbac")
+    {
         "rbac"
     } else if ev.contains("void") || ev.contains("refund") || res.contains("void_refund") {
         "void_refund"
@@ -244,9 +252,17 @@ fn classify_audit_event(event_type: &str, resource_type: &str) -> (&'static str,
         "rbac"
     } else if ev.contains("void") || ev.contains("refund") {
         "void_refund"
-    } else if ev.contains("create") || ev.contains("register") || ev.contains("add") || ev.contains("issue") {
+    } else if ev.contains("create")
+        || ev.contains("register")
+        || ev.contains("add")
+        || ev.contains("issue")
+    {
         "create"
-    } else if ev.contains("delete") || ev.contains("remove") || ev.contains("revoke") || ev.contains("purge") {
+    } else if ev.contains("delete")
+        || ev.contains("remove")
+        || ev.contains("revoke")
+        || ev.contains("purge")
+    {
         "delete"
     } else {
         "update"
@@ -305,12 +321,26 @@ async fn load_user_actor_profile_tx(
     let Some(r) = row else {
         return Ok(None);
     };
-    let hash_id: Uuid = r.try_get("hash_id").map_err(|e| ApiError::internal(meta, e))?;
-    let username: String = r.try_get("username").map_err(|e| ApiError::internal(meta, e))?;
-    let first: String = r.try_get("first_name").map_err(|e| ApiError::internal(meta, e))?;
-    let last: String = r.try_get("last_name").map_err(|e| ApiError::internal(meta, e))?;
-    let full = format!("{} {}", first.trim(), last.trim()).trim().to_owned();
-    let display_name = if full.is_empty() { username.clone() } else { full };
+    let hash_id: Uuid = r
+        .try_get("hash_id")
+        .map_err(|e| ApiError::internal(meta, e))?;
+    let username: String = r
+        .try_get("username")
+        .map_err(|e| ApiError::internal(meta, e))?;
+    let first: String = r
+        .try_get("first_name")
+        .map_err(|e| ApiError::internal(meta, e))?;
+    let last: String = r
+        .try_get("last_name")
+        .map_err(|e| ApiError::internal(meta, e))?;
+    let full = format!("{} {}", first.trim(), last.trim())
+        .trim()
+        .to_owned();
+    let display_name = if full.is_empty() {
+        username.clone()
+    } else {
+        full
+    };
 
     let role_names = sqlx::query_scalar::<_, String>(
         r#"
@@ -328,7 +358,10 @@ async fn load_user_actor_profile_tx(
     .await
     .map_err(|error| ApiError::internal(meta, error))?;
 
-    let primary_role = role_names.first().cloned().unwrap_or_else(|| "staff".to_owned());
+    let primary_role = role_names
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "staff".to_owned());
     let min_tier = if role_names.is_empty() {
         3
     } else {
@@ -339,7 +372,13 @@ async fn load_user_actor_profile_tx(
             .unwrap_or(3)
     };
 
-    Ok(Some((hash_id, username, display_name, primary_role, min_tier)))
+    Ok(Some((
+        hash_id,
+        username,
+        display_name,
+        primary_role,
+        min_tier,
+    )))
 }
 
 pub(super) async fn mirror_audit_event_tx(
@@ -540,7 +579,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
                 .post(ingest_activity_logs)
                 .delete(purge_activity_logs),
         )
-        .route("/api/v1/activity-logs/purge", post(purge_activity_logs_post))
+        .route(
+            "/api/v1/activity-logs/purge",
+            post(purge_activity_logs_post),
+        )
         .route(
             "/api/v1/activity-logs/{hash_id}",
             delete(delete_activity_log),
@@ -1187,15 +1229,9 @@ async fn delete_activity_log(
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
 
-    let deleted = delete_activity_log_core_tx(
-        &mut transaction,
-        auth.cafe_id,
-        &auth,
-        hash_id,
-        meta,
-    )
-    .await?
-    .ok_or_else(|| ApiError::not_found(meta))?;
+    let deleted = delete_activity_log_core_tx(&mut transaction, auth.cafe_id, &auth, hash_id, meta)
+        .await?
+        .ok_or_else(|| ApiError::not_found(meta))?;
 
     insert_audit_event(
         &mut transaction,
@@ -1357,13 +1393,28 @@ mod tests {
         let admin = AuthContext::for_test(3, &["admin"], &["users:manage"]);
         let manager = AuthContext::for_test(4, &["manager"], &["users:manage"]);
         let cashier = AuthContext::for_test(5, &["cashier"], &["orders:write"]);
+        let custom_reader = AuthContext::for_test(6, &["custom_audit"], &["activity:read"]);
+        let custom_deleter = AuthContext::for_test(7, &["custom_audit"], &["activity:delete"]);
         let api_key_empty = AuthContext::from_api_key_scopes(1, Default::default());
 
-        assert_eq!(caller_visibility(&owner, meta()).unwrap(), ViewerVisibility::All);
-        assert_eq!(caller_visibility(&superuser, meta()).unwrap(), ViewerVisibility::All);
-        assert_eq!(caller_visibility(&admin, meta()).unwrap(), ViewerVisibility::All);
+        assert_eq!(
+            caller_visibility(&owner, meta()).unwrap(),
+            ViewerVisibility::All
+        );
+        assert_eq!(
+            caller_visibility(&superuser, meta()).unwrap(),
+            ViewerVisibility::All
+        );
+        assert_eq!(
+            caller_visibility(&admin, meta()).unwrap(),
+            ViewerVisibility::All
+        );
         assert_eq!(
             caller_visibility(&manager, meta()).unwrap(),
+            ViewerVisibility::BelowOwner
+        );
+        assert_eq!(
+            caller_visibility(&custom_reader, meta()).unwrap(),
             ViewerVisibility::BelowOwner
         );
         assert!(caller_visibility(&cashier, meta()).is_err());
@@ -1371,6 +1422,7 @@ mod tests {
 
         assert!(can_delete_activity_logs(&owner));
         assert!(can_delete_activity_logs(&superuser));
+        assert!(can_delete_activity_logs(&custom_deleter));
         assert!(!can_delete_activity_logs(&admin));
         assert!(!can_delete_activity_logs(&manager));
         assert!(!can_delete_activity_logs(&cashier));
@@ -1411,10 +1463,22 @@ mod tests {
         assert_eq!(normalize_operation_type("bad_op"), None);
 
         assert_eq!(classify_audit_event("auth.login", "user"), ("auth", "auth"));
-        assert_eq!(classify_audit_event("user.role.updated", "user"), ("rbac", "rbac"));
-        assert_eq!(classify_audit_event("invoice.refunded", "invoice"), ("void_refund", "void_refund"));
-        assert_eq!(classify_audit_event("menu_item.created", "menu_item"), ("create", "menu"));
-        assert_eq!(classify_audit_event("order.deleted", "order"), ("delete", "orders"));
+        assert_eq!(
+            classify_audit_event("user.role.updated", "user"),
+            ("rbac", "rbac")
+        );
+        assert_eq!(
+            classify_audit_event("invoice.refunded", "invoice"),
+            ("void_refund", "void_refund")
+        );
+        assert_eq!(
+            classify_audit_event("menu_item.created", "menu_item"),
+            ("create", "menu")
+        );
+        assert_eq!(
+            classify_audit_event("order.deleted", "order"),
+            ("delete", "orders")
+        );
 
         let meta_diff = build_before_after_from_metadata(&serde_json::json!({
             "changes": [

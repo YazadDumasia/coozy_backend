@@ -55,7 +55,7 @@ docker compose up -d --build
 What `docker compose up -d --build` does automatically:
 1. A lightweight `secrets` init container (`alpine:3.23`) generates persistent random credentials (`postgres_password`, `redis_password`, `jwt_secret`) inside the `coozy_secrets` Docker volume if you have not created a `.env` file.
 2. `postgres` (`postgres:19-alpine`, database `coozythecafe`) and `redis` (`redis:7.2.17-alpine`) start and pass healthchecks.
-3. The `api` container starts, connects to PostgreSQL and Redis, automatically applies all **15 embedded migrations** (`73` tables), seeds the RBAC catalog (**8 roles** and **27 permissions**), provisions the default cafe and administrator account from [`config/default.toml`](./config/default.toml) (`[bootstrap]`) if no admin exists yet, and enables Swagger UI (`COOZY__SERVER__ENABLE_DOCS=true` by default in [`docker-compose.yml`](./docker-compose.yml)).
+3. The `api` container starts, connects to PostgreSQL and Redis, automatically applies the **embedded schema migration** (`73` tables), seeds the RBAC catalog (**8 roles** and **33 permissions**), provisions the default cafe and administrator account from [`config/default.toml`](./config/default.toml) (`[bootstrap]`) if no admin exists yet, and enables Swagger UI (`COOZY__SERVER__ENABLE_DOCS=true` by default in [`docker-compose.yml`](./docker-compose.yml)).
 
 Wait ~10–15 seconds, then verify every service is `(healthy)`:
 
@@ -143,7 +143,8 @@ Default database pool/timeouts and rate limits live in [`config/default.toml`](.
 
 ## Features
 
-- Rust-managed PostgreSQL migrations and idempotent role/permission seeders
+- Rust-managed PostgreSQL migration (`1` consolidated embedded schema / `73` tables) and idempotent role/permission seeders (`8` roles, `33` permissions)
+- Tier-scoped user activity audit logs (`/api/v1/activity-logs*`) with `before_after` secret redaction and chunked offline sync
 - Tenant-scoped authentication, self-service workspace signup (`/api/v1/auth/signup`), password reset (`/api/v1/auth/forgot-password`, `/reset-password`), TOTP MFA + recovery codes (`/api/v1/auth/mfa/*`), sessions, refresh-token rotation, and RBAC
 - Hashed API keys with scopes, expiry, rotation, revocation, per-key rate limits, `/api/v1/integrations/*` endpoints, and HMAC-SHA256 signed HTTPS webhooks (`/api/v1/admin/webhooks/*`) with SSRF protection
 - Tables, menu, item variations, reviews, combos, BOM recipes, customers, loyalty points/leaderboard, reservations (with table double-booking guards), and waitlist
@@ -272,7 +273,7 @@ cargo run
 
 ## Initial state and account setup
 
-On startup, `coozy_backend` automatically runs all 14 embedded PostgreSQL migrations (`72` tables) and seeds the RBAC catalog (`8` roles: `superuser`, `admin`, `owner`, `manager`, `waiter`, `cashier`, `chef`, `staff`; and `27` permissions).
+On startup, `coozy_backend` automatically runs the consolidated embedded PostgreSQL migration (`73` tables) and seeds the RBAC catalog (`8` roles: `superuser`, `admin`, `owner`, `manager`, `waiter`, `cashier`, `chef`, `staff`; and `33` permissions).
 
 When `bootstrap.enabled = true` (default in [`config/default.toml`](./config/default.toml)), startup also idempotently provisions the first cafe (`Coozy Cafe`), default payment modes (`Cash`, `Card`, `UPI`), and default `owner` account (`admin@coozy.local` / `admin` / `CoozyAdmin#2026!`) **only if no `superuser`, `owner`, or `admin` exists yet**. Subsequent restarts skip this step so password changes via `POST /api/v1/auth/change-password` are preserved.
 
@@ -330,7 +331,7 @@ All HTTP 4xx/5xx responses are recorded in `api_failure_logs` with transaction I
 
 ## Search, caching, and list ordering
 
-Menu categories, menu items, customers, admin users, and void/refund logs accept a `search` query (such as `/api/v1/menu/items?search=latte`) backed by tiered PostgreSQL search (`pg_trgm` trigram + `btree_gin` tenant-scoped indexes + `'simple'` full-text `tsvector` indexes added in schema migration 13):
+Menu categories, menu items, customers, admin users, and void/refund logs accept a `search` query (such as `/api/v1/menu/items?search=latte`) backed by tiered PostgreSQL search (`pg_trgm` trigram + `btree_gin` tenant-scoped indexes + `'simple'` full-text `tsvector` indexes):
 
 - **1–2 character queries** use fast B-tree prefix indexes (`lower(...) LIKE '<term>%'`) so short inputs do not trigger noisy fuzzy scans.
 - **3+ character queries** match exact, prefix, substring, multi-word `'simple'` full-text tokens, and typo-tolerant trigram similarity (`%` / `<%`), ranked by match relevance and bounded with validated `limit` / `page` / `offset` caps for large datasets (`limit` `1..=500` on menu/customers/void-refund lists, `1..=100` cursor-paginated on `/api/v1/admin/users`, and query strings capped at 100 characters).
@@ -338,7 +339,7 @@ Menu categories, menu items, customers, admin users, and void/refund logs accept
 
 Menu, customer, user, and void/refund reads/suggestions use a 45-second Redis cache scoped by cafe, resource namespace, and normalized filter. Writes advance the relevant cafe-specific cache generation (`menu`, `customers`, `users`, `void_refund_logs`), including offline sync mutations. If Redis cache access fails, the request logs the cache error and reads from PostgreSQL.
 
-Schema migration 2 adds base search/list indexes, migration 6 adds user-search indexes, and migration 13 enables `pg_trgm` + `btree_gin` with composite `(cafe_id, ...)` GIN indexes. Reorder endpoints update the submitted ordered IDs with one PostgreSQL set-based statement inside a transaction, instead of issuing one update per list item. `PUT /api/v1/menu/items/reorder` accepts `item_ids` in display order; optionally provide `category_hash_id` to reorder that category's complete item list. Without it, `item_ids` must cover the cafe's complete menu item list.
+The schema includes base B-tree prefix/list indexes, user-search indexes, and `pg_trgm` + `btree_gin` composite `(cafe_id, ...)` GIN indexes. Reorder endpoints update the submitted ordered IDs with one PostgreSQL set-based statement inside a transaction, instead of issuing one update per list item. `PUT /api/v1/menu/items/reorder` accepts `item_ids` in display order; optionally provide `category_hash_id` to reorder that category's complete item list. Without it, `item_ids` must cover the cafe's complete menu item list.
 
 ## User and RBAC management
 
@@ -357,9 +358,9 @@ The Flutter database DAO supports searchable/paginated login-user management and
 
 User operations require `users:manage` or `system:admin`. Role and direct-permission delegation cannot grant permissions the acting user does not hold, except for the `superuser` role. Direct grants are additive to role grants and stored per user in `user_permissions`; there is no deny override. The effective set is loaded from PostgreSQL on each authenticated request, so changes apply on the next request. Only a `superuser` can change the global role/permission catalog: role definitions are shared across cafes in the current schema. Built-in role names cannot be renamed or deleted, and the `superuser` permission mapping cannot be changed. Mutations are validated, transactional, and audit logged.
 
-Rust migration 6 adds search, user pagination, and recent-session indexes; migration 7 provisions the least-privilege `users:manage` permission; migration 8 creates the per-user permission grant table and lookup index. Default role grants are seeded only when a role has no permission assignments, so subsequent application restarts do not silently restore permissions removed by an administrator.
+The schema includes search, user pagination, and recent-session indexes, the `user_permissions` grant table and lookup index, and aligns the `33`-permission catalog with the Flutter client's `30` app scopes (`users:manage`, `activity:read`, `activity:delete`, `reservations:write`, `sold_out:write`, `expenditure:write`, `ai:use`, etc., while preserving backend `api_keys:manage`, `system:admin`, and legacy `user:manage` compatibility), granting `sold_out:write` to `chef`, `reservations:write` to `waiter`, and keeping `activity:delete` restricted to `owner` and `superuser`. Default role grants are seeded only when a role has no permission assignments.
 
-The Flutter `UserRole` enum currently does not include `chef`, although the backend exposes the Chef role required by the API specification. The Flutter client should add that enum value before assigning Chef accounts through its UI.
+Both the Flutter `UserRole` enum and `coozy_backend` expose all 8 built-in roles (`superuser`, `owner`, `admin`, `manager`, `waiter`, `cashier`, `chef`, `staff`), so Chef, Waiter, Cashier, and custom-role accounts can be assigned and synced seamlessly across client and backend.
 
 ## Flutter synchronization contract
 
@@ -368,7 +369,7 @@ The synchronization upload routes accept the Flutter app's camelCase JSON fields
 - `POST /api/v1/sync/batch-mutations`: `cafeId`, `deviceId`, `batchId`, `clientTimestamp`, and `mutations`
 - `POST /api/v1/sync/orders/batch`, `/api/v1/sync/invoices/batch`, and `/api/v1/sync/activity-logs/batch`: `cafeId`, `deviceId`, `batchSessionId`, chunk metadata (`chunkIndex`, `totalChunks`, `batchSize`, `isLastBatch`, `mutationIds`), and the matching `orders`, `invoices`, or `activityLogs` array (chunks of up to 20 records)
 
-The tenant is taken from the authenticated user's token; the client-supplied `cafeId` is not used for authorization. These routes require `sync:write`; snapshot and pull require `sync:read`. The initial seeder grants these permissions to administrators, owners, and managers. The Flutter app persists a per-install device UUID rather than sharing a hardcoded device identity.
+The tenant is taken from the authenticated user's token; the client-supplied `cafeId` is not used for authorization. These routes require `sync:write`; snapshot and pull require `sync:read`. Entity-level write checks during sync push also honor granular scopes (`sold_out:write` alongside `menu:write`, `reservations:write` alongside `tables:write`, and `expenditure:write` alongside `staff:manage`). The initial seeder grants core sync permissions to administrators, owners, and managers. The Flutter app persists a per-install device UUID rather than sharing a hardcoded device identity. Menu and variation sync payloads also support Drift v3 fields (`duration` in minutes, `durationSeconds`, `isSimpleVariation`, flexible `foodType` labels, nullable variation `name`, and string-or-number `quantity`).
 
 Order `CREATE` mutations carry a complete aggregate with stable public UUID references and an idempotency key. The server resolves menu prices and calculates totals from canonical data. Order deletion is soft-deleted on the server and conflicts if an invoice already exists. Order `UPDATE` mutations are returned as conflicts until an explicit safe update workflow is implemented. Invoice `CREATE` mutations carry the stable order/invoice IDs, checkout adjustments, and tenders; totals are recomputed server-side and invoice application is idempotent. Invoice updates/deletes and unsupported generic mutations are reported as item failures rather than acknowledged as successful.
 
@@ -378,11 +379,13 @@ Incremental `GET /api/v1/sync/pull` queries changed database rows (both REST mut
 
 ## User Activity Audit Logs
 
-`v015_user_activity_logs` adds the indexed `user_activity_logs` table (mirroring non-sync `audit_events` transactions automatically via `mirror_audit_event_tx` while redacting sensitive `before -> after` fields) and exposes tier-scoped endpoints under `/api/v1/activity-logs`:
+The schema includes the indexed `user_activity_logs` table (mirroring non-sync `audit_events` transactions automatically via `mirror_audit_event_tx` while redacting sensitive `before -> after` fields) and exposes tier-scoped endpoints under `/api/v1/activity-logs`:
 
 - `GET /api/v1/activity-logs`: Filter by `user_hash_id`, `username`, `direction` (`all`, `by_user`, `on_user`), `from_date`, `to_date` (`YYYY-MM-DD`), `op_type`, `module`, `q`, `limit` (`1..=200`), and `offset`, returning `items`, `has_more`, `summary` KPI totals, `can_delete`, and `include_owner_tier`. Tier 1 (`owner`, `superuser`, `admin`) inspects all tiers; Tier 2 (`manager`, custom management roles) inspects strictly below-owner operations (`actor_tier > 1 AND (target_tier IS NULL OR target_tier > 1)`); Tier 3 returns HTTP `403`.
 - `POST /api/v1/activity-logs`: Ingest single or chunked batches (`batch_session_id`, `chunk_index`, `total_chunks`, up to 200 items) idempotently by `hash_id`.
-- `DELETE /api/v1/activity-logs/{hash_id}` and `POST|DELETE /api/v1/activity-logs/purge`: Strictly restricted to **`owner` or `superuser`** roles (never `admin`, `manager`, or API keys), recording `sync_tombstones` so deletions propagate across devices on incremental `/api/v1/sync/pull`.
+- `DELETE /api/v1/activity-logs/{hash_id}` and `POST|DELETE /api/v1/activity-logs/purge`: Restricted to **`owner`, `superuser`, or explicit `activity:delete` permission** (never seeded to `admin`, `manager`, or API keys), recording `sync_tombstones` so deletions propagate across devices on incremental `/api/v1/sync/pull`.
+
+The menu and RBAC schema aligns with the Flutter Drift v3 schema: including `duration_seconds` (`0..=59`) on `menu_items` and `menu_item_variations`, `duration` stored in minutes, nullable `menu_item_variations.name`, flexible `VARCHAR(50)` `menu_item_variations.quantity`, non-empty `menu_items.food_type` up to 50 chars, `is_simple_variation` flags, and all 33 seeded permissions (`activity:read`, `activity:delete`, `reservations:write`, `sold_out:write`, `expenditure:write`, `ai:use`, etc.).
 
 ## Notifications
 
@@ -523,8 +526,8 @@ Migrations are registered and executed from Rust code. The application:
 
 1. Creates the migration-history table
 2. Acquires a PostgreSQL advisory lock
-3. Checks migration versions and checksums
-4. Executes pending migrations transactionally
+3. Checks migration version and checksum
+4. Executes the pending migration transactionally
 5. Seeds roles and permissions idempotently
 
 No external `.sql` migration files are required.
@@ -588,7 +591,7 @@ src/
 │   ├── migrations/
 │   │   ├── mod.rs
 │   │   ├── runner.rs
-│   │   └── v001_initial_schema.rs .. v015_user_activity_logs.rs
+│   │   └── v001_initial_schema.rs
 │   ├── mod.rs
 │   ├── pool.rs
 │   └── seeders.rs
@@ -646,7 +649,7 @@ tests/
 - Prefer `POST /api/v1/ws/kitchen/ticket` + `?ticket=<ticket>` for the KDS WebSocket; `?token=<JWT>` remains only as a deprecated compatibility fallback.
 - HTTP requests enforce a `512`-permit concurrency cap and `30s` timeout, plus stricter rate limits on `/api/v1/auth/{login,refresh,register,signup,forgot-password,reset-password}` and heavy `/api/v1/{reports,sync}/*` endpoints.
 - Refresh-token reuse, blacklisted session attempts, and rate-limit spikes trigger Redis-deduplicated `SECURITY_RED_ALERT` logs, `audit_events`, and `security_red_alert` inbox notifications for active `Owner`/`Admin`/`SuperUser` accounts.
-- PostgreSQL remains the source of truth for authentication sessions and financial records (v11: analytics/sync indexes; v12: `daily_invoice_summaries` triggers & cursor index; v13: `pg_trgm` + `btree_gin` search indexes; v14: `pos_shifts`, `cash_drawer_movements`, `webhooks`, `webhook_deliveries`, `user_mfa`, `password_reset_tokens`, soft-delete partial indexes, and `sync_cursors.last_synced_id`; v15: `user_activity_logs` composite tier/actor/target/day-key/operation/module audit indexes).
+- PostgreSQL remains the source of truth for authentication sessions and financial records (including analytics/sync indexes, `daily_invoice_summaries` triggers & cursor index, `pg_trgm` + `btree_gin` search indexes, `pos_shifts`, `cash_drawer_movements`, `webhooks`, `webhook_deliveries`, `user_mfa`, `password_reset_tokens`, soft-delete partial indexes, `sync_cursors.last_synced_id`, `user_activity_logs` composite tier/actor/target/day-key/operation/module audit indexes, `duration_seconds`, nullable variation `name`, text variation `quantity`, flexible `food_type`, and 33-permission RBAC parity).
 
 ## Testing
 

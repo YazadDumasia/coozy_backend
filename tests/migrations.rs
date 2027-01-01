@@ -99,12 +99,12 @@ async fn clean_schema_initializes_and_reruns_without_duplicate_migrations()
                 .await?;
 
                 assert_eq!(
-                    table_count, 72,
-                    "expected 71 domain/support tables plus migration history"
+                    table_count, 73,
+                    "expected 72 domain/support tables plus migration history"
                 );
                 assert_eq!(role_count, 8, "all specified role variants must be seeded");
                 assert_eq!(
-                    migration_count, 14,
+                    migration_count, 1,
                     "rerunning must not apply the migration twice"
                 );
                 assert_eq!(
@@ -178,6 +178,32 @@ async fn clean_schema_initializes_and_reruns_without_duplicate_migrations()
                     expected_index_count, 26,
                     "expected optimized service indexes"
                 );
+                let permission_count = sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM permissions \
+                     WHERE name IN ('activity:read', 'activity:delete', 'reservations:write', \
+                                    'sold_out:write', 'expenditure:write', 'ai:use')",
+                )
+                .fetch_one(&pool)
+                .await?;
+                assert_eq!(permission_count, 6, "expected 6 Drift v3 RBAC permissions");
+                let variation_qty_type = sqlx::query_scalar::<_, String>(
+                    "SELECT data_type FROM information_schema.columns \
+                     WHERE table_schema = $1 AND table_name = 'menu_item_variations' \
+                       AND column_name = 'quantity'",
+                )
+                .bind(&schema)
+                .fetch_one(&pool)
+                .await?;
+                assert_eq!(variation_qty_type, "character varying");
+                let variation_name_nullable = sqlx::query_scalar::<_, String>(
+                    "SELECT is_nullable FROM information_schema.columns \
+                     WHERE table_schema = $1 AND table_name = 'menu_item_variations' \
+                       AND column_name = 'name'",
+                )
+                .bind(&schema)
+                .fetch_one(&pool)
+                .await?;
+                assert_eq!(variation_name_nullable, "YES");
                 Ok::<(), Box<dyn Error + Send + Sync>>(())
             }
             .await;

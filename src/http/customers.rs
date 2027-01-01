@@ -194,6 +194,18 @@ fn require_write(
     }
 }
 
+fn require_any_permission(
+    auth: &AuthContext,
+    permissions: &[&str],
+    meta: RequestMeta,
+) -> Result<(), ApiError> {
+    if permissions.iter().any(|perm| auth.has_permission(perm)) {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden(meta))
+    }
+}
+
 async fn list_customers(
     State(state): State<AppState>,
     Extension(meta): Extension<RequestMeta>,
@@ -1048,7 +1060,11 @@ async fn list_reservations(
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Response, ApiError> {
-    require_read(&auth, "tables", meta)?;
+    require_any_permission(
+        &auth,
+        &["tables:read", "tables:write", "reservations:write"],
+        meta,
+    )?;
     let rows = sqlx::query(
         r#"
         SELECT r.hash_id, c.hash_id AS customer_hash_id,
@@ -1086,7 +1102,7 @@ async fn create_reservation(
     Extension(auth): Extension<AuthContext>,
     Json(request): Json<ReservationRequest>,
 ) -> Result<Response, ApiError> {
-    require_write(&auth, "tables", meta)?;
+    require_any_permission(&auth, &["tables:write", "reservations:write"], meta)?;
     validate_payload(&request, meta)?;
     if request.reservation_date_time <= Utc::now() {
         return Err(ApiError::validation(
@@ -1178,7 +1194,7 @@ async fn update_reservation(
     Path(reservation_id): Path<Uuid>,
     Json(request): Json<ReservationRequest>,
 ) -> Result<Response, ApiError> {
-    require_write(&auth, "tables", meta)?;
+    require_any_permission(&auth, &["tables:write", "reservations:write"], meta)?;
     validate_payload(&request, meta)?;
     let mut transaction = state
         .pool
@@ -1284,7 +1300,7 @@ async fn delete_reservation(
     Extension(auth): Extension<AuthContext>,
     Path(reservation_id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
-    require_write(&auth, "tables", meta)?;
+    require_any_permission(&auth, &["tables:write", "reservations:write"], meta)?;
     let mut transaction = state
         .pool
         .begin()
@@ -1369,7 +1385,7 @@ async fn update_reservation_status(
     Path(reservation_id): Path<Uuid>,
     Json(request): Json<ReservationStatusRequest>,
 ) -> Result<Response, ApiError> {
-    require_write(&auth, "tables", meta)?;
+    require_any_permission(&auth, &["tables:write", "reservations:write"], meta)?;
     validate_payload(&request, meta)?;
     let mut transaction = state
         .pool

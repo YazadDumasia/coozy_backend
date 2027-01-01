@@ -17,15 +17,20 @@ use super::{
     AppState,
     auth::{AuthContext, authenticate, insert_audit_event, validate_payload},
     cache, success,
+    validation::{
+        deserialize_optional_quantity_text, resolve_quantity_with_unit, validate_duration_seconds,
+    },
 };
 use crate::error::{ApiError, RequestMeta};
 
 #[derive(Debug, Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
 struct VariationRequest {
-    #[validate(length(min = 1, max = 150))]
-    name: String,
-    quantity: Option<Decimal>,
+    #[validate(length(max = 150))]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_quantity_text")]
+    #[validate(length(max = 50))]
+    quantity: Option<String>,
     #[validate(length(max = 50))]
     purchase_unit: Option<String>,
     cost_price: Decimal,
@@ -33,6 +38,7 @@ struct VariationRequest {
     stock_quantity: Option<Decimal>,
     sort_order_index: Option<i32>,
     duration: Option<i32>,
+    duration_seconds: Option<i32>,
     is_today_available: Option<bool>,
 }
 
@@ -74,8 +80,8 @@ struct ComboRequest {
 struct VariationData {
     hash_id: Uuid,
     menu_item_hash_id: Uuid,
-    name: String,
-    quantity: Decimal,
+    name: Option<String>,
+    quantity: Option<String>,
     purchase_unit: Option<String>,
     is_today_available: bool,
     cost_price: Decimal,
@@ -83,6 +89,7 @@ struct VariationData {
     stock_quantity: Decimal,
     sort_order_index: i32,
     duration: i32,
+    duration_seconds: Option<i32>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -156,7 +163,8 @@ async fn list_variations(
         r#"
         SELECT v.hash_id, i.hash_id AS menu_item_hash_id, v.name, v.quantity,
                v.purchase_unit, v.is_today_available, v.cost_price, v.selling_price,
-               v.stock_quantity, v.sort_order_index, v.duration, v.created_at, v.updated_at
+               v.stock_quantity, v.sort_order_index, v.duration, v.duration_seconds,
+               v.created_at, v.updated_at
         FROM menu_item_variations v
         JOIN menu_items i ON i.id = v.menu_item_id
         WHERE v.cafe_id = $1
@@ -164,7 +172,7 @@ async fn list_variations(
           AND i.cafe_id = $1
           AND i.is_deleted = FALSE
           AND v.is_deleted = FALSE
-        ORDER BY v.sort_order_index ASC, v.name ASC
+        ORDER BY v.sort_order_index ASC, v.name ASC NULLS LAST, v.id ASC
         "#,
     )
     .bind(auth.cafe_id)
@@ -193,18 +201,26 @@ async fn create_variation(
 ) -> Result<Response, ApiError> {
     require_menu_write(&auth, meta)?;
     validate_payload(&request, meta)?;
+    let duration_seconds =
+        validate_duration_seconds(meta, "duration_seconds", request.duration_seconds)?;
     if request.cost_price.is_sign_negative()
         || request.selling_price.is_sign_negative()
         || request.stock_quantity.is_some_and(|q| q.is_sign_negative())
-        || request.quantity.is_some_and(|q| q.is_sign_negative())
         || request.duration.is_some_and(|d| d < 0)
     {
         return Err(ApiError::validation(
             meta,
-            "Pricing, quantity, duration, and stock fields must be non-negative.",
+            "Pricing, duration, and stock fields must be non-negative.",
             "selling_price",
         ));
     }
+    let variation_name = request
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let quantity =
+        resolve_quantity_with_unit(request.quantity.clone(), request.purchase_unit.as_deref());
     let mut transaction = state
         .pool
         .begin()
@@ -226,21 +242,23 @@ async fn create_variation(
             INSERT INTO menu_item_variations
                 (cafe_id, menu_item_id, name, quantity, purchase_unit, is_today_available,
                  cost_price, selling_price, stock_quantity, sort_order_index, duration,
-                 created_by, updated_by)
-            VALUES ($1, $2, $3, COALESCE($4, 1), $5, COALESCE($6, TRUE),
-                    $7, $8, COALESCE($9, 0), COALESCE($10, 0), COALESCE($11, 15), $12, $12)
+                 duration_seconds, created_by, updated_by)
+            VALUES ($1, $2, $3, $4, $5, COALESCE($6, TRUE),
+                    $7, $8, COALESCE($9, 0), COALESCE($10, 0), COALESCE($11, 15),
+                    $12, $13, $13)
             RETURNING *
         )
-        SELECT v.hash_id, $13::uuid AS menu_item_hash_id, v.name, v.quantity,
+        SELECT v.hash_id, $14::uuid AS menu_item_hash_id, v.name, v.quantity,
                v.purchase_unit, v.is_today_available, v.cost_price, v.selling_price,
-               v.stock_quantity, v.sort_order_index, v.duration, v.created_at, v.updated_at
+               v.stock_quantity, v.sort_order_index, v.duration, v.duration_seconds,
+               v.created_at, v.updated_at
         FROM inserted v
         "#,
     )
     .bind(auth.cafe_id)
     .bind(menu_item_row_id)
-    .bind(request.name.trim())
-    .bind(request.quantity)
+    .bind(variation_name)
+    .bind(&quantity)
     .bind(&request.purchase_unit)
     .bind(request.is_today_available)
     .bind(request.cost_price)
@@ -248,6 +266,7 @@ async fn create_variation(
     .bind(request.stock_quantity)
     .bind(request.sort_order_index)
     .bind(request.duration)
+    .bind(duration_seconds)
     .bind(auth.user_id)
     .bind(item_id)
     .fetch_one(&mut *transaction)
@@ -256,14 +275,14 @@ async fn create_variation(
     let variation_hash_id: Uuid = row
         .try_get("hash_id")
         .map_err(|error| ApiError::internal(meta, error))?;
-    sqlx::query(
-        "UPDATE menu_items SET is_simple_variation = FALSE, updated_by = $1, updated_at = NOW() WHERE id = $2",
+    sync_item_simple_variation_flag(
+        &mut transaction,
+        auth.cafe_id,
+        menu_item_row_id,
+        auth.user_id,
+        meta,
     )
-    .bind(auth.user_id)
-    .bind(menu_item_row_id)
-    .execute(&mut *transaction)
-    .await
-    .map_err(|error| ApiError::internal(meta, error))?;
+    .await?;
     insert_audit_event(
         &mut transaction,
         auth.cafe_id,
@@ -297,18 +316,24 @@ async fn update_variation(
 ) -> Result<Response, ApiError> {
     require_menu_write(&auth, meta)?;
     validate_payload(&request, meta)?;
+    let duration_seconds =
+        validate_duration_seconds(meta, "duration_seconds", request.duration_seconds)?;
     if request.cost_price.is_sign_negative()
         || request.selling_price.is_sign_negative()
         || request.stock_quantity.is_some_and(|q| q.is_sign_negative())
-        || request.quantity.is_some_and(|q| q.is_sign_negative())
         || request.duration.is_some_and(|d| d < 0)
     {
         return Err(ApiError::validation(
             meta,
-            "Pricing, quantity, duration, and stock fields must be non-negative.",
+            "Pricing, duration, and stock fields must be non-negative.",
             "selling_price",
         ));
     }
+    let variation_name = request
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let mut transaction = state
         .pool
         .begin()
@@ -327,20 +352,22 @@ async fn update_variation(
                 stock_quantity = COALESCE($7, stock_quantity),
                 sort_order_index = COALESCE($8, sort_order_index),
                 duration = COALESCE($9, duration),
-                updated_by = $10,
+                duration_seconds = COALESCE($10, duration_seconds),
+                updated_by = $11,
                 updated_at = NOW()
-            WHERE hash_id = $11 AND cafe_id = $12 AND is_deleted = FALSE
+            WHERE hash_id = $12 AND cafe_id = $13 AND is_deleted = FALSE
             RETURNING *
         )
-        SELECT v.hash_id, i.hash_id AS menu_item_hash_id, v.name, v.quantity,
+        SELECT v.hash_id, v.menu_item_id, i.hash_id AS menu_item_hash_id, v.name, v.quantity,
                v.purchase_unit, v.is_today_available, v.cost_price, v.selling_price,
-               v.stock_quantity, v.sort_order_index, v.duration, v.created_at, v.updated_at
+               v.stock_quantity, v.sort_order_index, v.duration, v.duration_seconds,
+               v.created_at, v.updated_at
         FROM updated v
         JOIN menu_items i ON i.id = v.menu_item_id
         "#,
     )
-    .bind(request.name.trim())
-    .bind(request.quantity)
+    .bind(variation_name)
+    .bind(&request.quantity)
     .bind(&request.purchase_unit)
     .bind(request.is_today_available)
     .bind(request.cost_price)
@@ -348,6 +375,7 @@ async fn update_variation(
     .bind(request.stock_quantity)
     .bind(request.sort_order_index)
     .bind(request.duration)
+    .bind(duration_seconds)
     .bind(auth.user_id)
     .bind(variation_id)
     .bind(auth.cafe_id)
@@ -355,6 +383,17 @@ async fn update_variation(
     .await
     .map_err(|error| ApiError::internal(meta, error))?
     .ok_or_else(|| ApiError::not_found(meta))?;
+    let menu_item_row_id: i64 = row
+        .try_get("menu_item_id")
+        .map_err(|error| ApiError::internal(meta, error))?;
+    sync_item_simple_variation_flag(
+        &mut transaction,
+        auth.cafe_id,
+        menu_item_row_id,
+        auth.user_id,
+        meta,
+    )
+    .await?;
     insert_audit_event(
         &mut transaction,
         auth.cafe_id,
@@ -391,20 +430,27 @@ async fn delete_variation(
         .begin()
         .await
         .map_err(|error| ApiError::internal(meta, error))?;
-    let result = sqlx::query(
+    let menu_item_row_id = sqlx::query_scalar::<_, i64>(
         "UPDATE menu_item_variations SET is_deleted = TRUE, is_today_available = FALSE, \
          updated_by = $1, updated_at = NOW() \
-         WHERE hash_id = $2 AND cafe_id = $3 AND is_deleted = FALSE",
+         WHERE hash_id = $2 AND cafe_id = $3 AND is_deleted = FALSE \
+         RETURNING menu_item_id",
     )
     .bind(auth.user_id)
     .bind(variation_id)
     .bind(auth.cafe_id)
-    .execute(&mut *transaction)
+    .fetch_optional(&mut *transaction)
     .await
-    .map_err(|error| ApiError::internal(meta, error))?;
-    if result.rows_affected() == 0 {
-        return Err(ApiError::not_found(meta));
-    }
+    .map_err(|error| ApiError::internal(meta, error))?
+    .ok_or_else(|| ApiError::not_found(meta))?;
+    sync_item_simple_variation_flag(
+        &mut transaction,
+        auth.cafe_id,
+        menu_item_row_id,
+        auth.user_id,
+        meta,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO sync_tombstones (cafe_id, entity_type, record_hash_id) \
          VALUES ($1, 'menu_item_variations', $2) \
@@ -1099,6 +1145,39 @@ async fn fetch_combo_by_hash(
     }))
 }
 
+async fn sync_item_simple_variation_flag(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    cafe_id: i64,
+    menu_item_row_id: i64,
+    user_id: i64,
+    meta: RequestMeta,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        r#"
+        UPDATE menu_items
+        SET is_simple_variation = NOT EXISTS (
+            SELECT 1
+            FROM menu_item_variations v
+            WHERE v.menu_item_id = menu_items.id
+              AND v.cafe_id = $1
+              AND v.is_deleted = FALSE
+            HAVING COUNT(*) > 1
+                OR COALESCE(BOOL_OR(btrim(COALESCE(v.name, '')) <> ''), FALSE)
+        ),
+            updated_by = $2,
+            updated_at = NOW()
+        WHERE id = $3 AND cafe_id = $1
+        "#,
+    )
+    .bind(cafe_id)
+    .bind(user_id)
+    .bind(menu_item_row_id)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|error| ApiError::internal(meta, error))?;
+    Ok(())
+}
+
 fn map_variation(
     row: &sqlx::postgres::PgRow,
     meta: RequestMeta,
@@ -1137,6 +1216,9 @@ fn map_variation(
         duration: row
             .try_get("duration")
             .map_err(|error| ApiError::internal(meta, error))?,
+        duration_seconds: row
+            .try_get("duration_seconds")
+            .map_err(|error| ApiError::internal(meta, error))?,
         created_at: row
             .try_get("created_at")
             .map_err(|error| ApiError::internal(meta, error))?,
@@ -1163,5 +1245,32 @@ mod tests {
         assert!(validate_rating(Decimal::from_str("4.5").unwrap(), meta).is_ok());
         assert!(validate_rating(Decimal::from_str("0.5").unwrap(), meta).is_err());
         assert!(validate_rating(Decimal::from_str("5.1").unwrap(), meta).is_err());
+    }
+
+    #[test]
+    fn variation_request_allows_unnamed_variation_and_string_or_number_quantity() {
+        let unnamed: super::VariationRequest = serde_json::from_value(serde_json::json!({
+            "name": null,
+            "quantity": 1,
+            "purchase_unit": "Unit",
+            "cost_price": 40,
+            "selling_price": 120,
+            "duration": 2,
+            "duration_seconds": 15
+        }))
+        .expect("variation request without name should deserialize");
+        assert_eq!(unnamed.name, None);
+        assert_eq!(unnamed.quantity.as_deref(), Some("1"));
+        assert_eq!(unnamed.duration_seconds, Some(15));
+
+        let text_qty: super::VariationRequest = serde_json::from_value(serde_json::json!({
+            "name": "Large",
+            "quantity": "350 ml",
+            "cost_price": 50,
+            "selling_price": 160
+        }))
+        .expect("variation request with text quantity should deserialize");
+        assert_eq!(text_qty.name.as_deref(), Some("Large"));
+        assert_eq!(text_qty.quantity.as_deref(), Some("350 ml"));
     }
 }
